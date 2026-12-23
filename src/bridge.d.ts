@@ -1,11 +1,13 @@
 export interface BridgeState {
-  settings: { port: number; apiKey: string; lan: boolean; autoStart: boolean }
+  settings: { port: number; apiKey: string; lan: boolean; autoStart: boolean; https: boolean; certFile: string; keyFile: string }
   running: boolean
   serverError: string
   autoStartSupported: boolean
   account: { email: string; plan: string } | null
   baseUrl: string
   lanUrls: string[]
+  /** The HTTPS certificate in use; null when HTTPS is off. */
+  tls: { mode: 'self-signed' | 'custom'; fingerprint: string; names: string[]; validTo: string; missing: string[] } | null
 }
 declare global {
   interface Window {
@@ -16,9 +18,13 @@ declare global {
       logout(): Promise<BridgeState>
       start(): Promise<BridgeState>
       stop(): Promise<BridgeState>
-      setSettings(s: { port: number; lan: boolean }): Promise<BridgeState>
+      setSettings(s: { port?: number; lan?: boolean; https?: boolean }): Promise<BridgeState>
       setAutoStart(enabled: boolean): Promise<BridgeState>
       regenKey(): Promise<BridgeState>
+      chooseCert(): Promise<BridgeState>
+      useSelfSigned(): Promise<BridgeState>
+      renewCert(): Promise<BridgeState>
+      exportCert(): Promise<BridgeState>
       copy(t: string): Promise<void>
       onLog(cb: (line: string) => void): () => void
       onState(cb: (state: BridgeState) => void): () => void

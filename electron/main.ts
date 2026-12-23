@@ -1,35 +1,78 @@
+import fs from 'node:fs'
 import type http from 'node:http'
+import type https from 'node:https'
 import path from 'node:path'
 import os from 'node:os'
-import { BrowserWindow, Menu, Tray, app, clipboard, ipcMain } from 'electron'
+import { BrowserWindow, Menu, Tray, app, clipboard, dialog, ipcMain } from 'electron'
 import { cancelLogin, login } from './auth'
 import { HIDDEN_ARG, autoStartSupported, setAutoStart } from './autostart'
 import { createProxy } from './proxy'
-import { type Settings, loadSettings, loadTokens, newKey, saveSettings, saveTokens } from './store'
+import {
+  type Settings,
+  loadSelfSigned,
+  loadSettings,
+  loadTokens,
+  newKey,
+  saveSelfSigned,
+  saveSettings,
+  saveTokens,
+} from './store'
+import { type TlsMaterial, describe, generateSelfSigned, isExpiring, leafPem, loadCustom } from './tls'
 import { trayIcon } from './tray-icon'
 
 let win: BrowserWindow | null = null
 let tray: Tray | null = null
-let server: http.Server | null = null
+let server: http.Server | https.Server | null = null
 let settings: Settings
 let tokens = null as ReturnType<typeof loadTokens>
 let serverError = ''
 let quitting = false
+/** The certificate the HTTPS server uses, so the built-in test panel can trust it and the user can export it. */
+let tlsMaterial: TlsMaterial | null = null
 
 const log = (line: string) => win?.webContents.send('log', `${new Date().toLocaleTimeString('en-GB')}  ${line}`)
 
+const customCert = () => !!(settings.certFile && settings.keyFile)
+
+/**
+ * The certificate for HTTPS: the user's own files, or the app's self-signed one. That one is made again only when
+ * it is missing or close to expiring, since clients must trust each new one; new addresses are shown in the window.
+ */
+function prepareTls(renew = false): TlsMaterial {
+  if (customCert()) return (tlsMaterial = loadCustom(settings.certFile, settings.keyFile))
+  let m = renew ? null : loadSelfSigned()
+  if (!m || isExpiring(m)) {
+    const had = renew || !!m
+    m = generateSelfSigned()
+    saveSelfSigned(m)
+    log(had ? 'New self-signed certificate: clients must trust the new one.' : 'Created a self-signed certificate.')
+  }
+  return (tlsMaterial = m)
+}
+
+function tlsInfo() {
+  if (!settings.https || !tlsMaterial) return null
+  try {
+    return describe(tlsMaterial, customCert() ? 'custom' : 'self-signed')
+  } catch {
+    return null
+  }
+}
+
 function state() {
+  const scheme = settings.https ? 'https' : 'http'
   return {
     settings,
     running: !!server?.listening,
     serverError,
     autoStartSupported: autoStartSupported(),
     account: tokens && { email: tokens.email, plan: tokens.plan },
-    baseUrl: `http://127.0.0.1:${settings.port}/v1`,
+    baseUrl: `${scheme}://127.0.0.1:${settings.port}/v1`,
     lanUrls: Object.values(os.networkInterfaces())
       .flat()
       .filter((i) => i && i.family === 'IPv4' && !i.internal)
-      .map((i) => `http://${i!.address}:${settings.port}/v1`),
+      .map((i) => `${scheme}://${i!.address}:${settings.port}/v1`),
+    tls: tlsInfo(),
   }
 }
 
@@ -51,15 +94,28 @@ function stopServer() {
 async function startServer() {
   await stopServer()
   serverError = ''
-  const s = createProxy({
-    getTokens: () => tokens,
-    setTokens: (t) => {
-      tokens = t
-      saveTokens(t)
+  let material: TlsMaterial | undefined
+  if (settings.https) {
+    try {
+      material = prepareTls()
+    } catch (e) {
+      serverError = `HTTPS: ${(e as Error).message}`
+      updateTray()
+      return
+    }
+  }
+  const s = createProxy(
+    {
+      getTokens: () => tokens,
+      setTokens: (t) => {
+        tokens = t
+        saveTokens(t)
+      },
+      getKey: () => settings.apiKey,
+      log,
     },
-    getKey: () => settings.apiKey,
-    log,
-  })
+    material,
+  )
   await new Promise<void>((resolve) => {
     s.once('error', (e: NodeJS.ErrnoException) => {
       serverError = e.code === 'EADDRINUSE' ? `Port ${settings.port} is already in use` : e.message
@@ -67,7 +123,7 @@ async function startServer() {
     })
     s.listen(settings.port, settings.lan ? '0.0.0.0' : '127.0.0.1', () => {
       server = s
-      log(`Server listening on port ${settings.port}`)
+      log(`Server listening on port ${settings.port} (${material ? 'HTTPS' : 'HTTP'})`)
       resolve()
     })
   })
@@ -152,6 +208,21 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(() => {
     settings = loadSettings()
     tokens = loadTokens()
+    if (settings.https) {
+      try {
+        prepareTls()
+      } catch (e) {
+        serverError = `HTTPS: ${(e as Error).message}`
+      }
+    }
+
+    // The built-in test panel calls the local server; trust exactly the certificate it serves, and nothing else.
+    app.on('certificate-error', (event, _wc, _url, _error, certificate, callback) => {
+      if (tlsMaterial && leafPem(certificate.data) === leafPem(tlsMaterial.cert)) {
+        event.preventDefault()
+        callback(true)
+      } else callback(false)
+    })
 
     ipcMain.handle('state', () => state())
     ipcMain.handle('login', async () => {
@@ -178,9 +249,75 @@ if (!app.requestSingleInstanceLock()) {
     })
     ipcMain.handle('set-settings', async (_, s: Partial<Settings>) => {
       const wasRunning = !!server
-      settings = { ...settings, port: Number(s.port) || settings.port, lan: !!s.lan }
+      const next = {
+        ...settings,
+        port: Number(s.port) || settings.port,
+        lan: s.lan === undefined ? settings.lan : !!s.lan,
+        https: s.https === undefined ? settings.https : !!s.https,
+      }
+      if (next.https && !settings.https) {
+        // Make the certificate now, so it can be exported before the server starts; refuse if it cannot be loaded.
+        const prev = settings
+        settings = next
+        try {
+          prepareTls()
+        } catch (e) {
+          settings = prev
+          throw e
+        }
+      }
+      settings = next
       saveSettings(settings)
       if (wasRunning) await startServer()
+      return state()
+    })
+    ipcMain.handle('choose-cert', async () => {
+      const pick = async (title: string, filters: Electron.FileFilter[]) => {
+        const r = await dialog.showOpenDialog(win!, { title, properties: ['openFile'], filters })
+        return r.canceled ? '' : r.filePaths[0]
+      }
+      const certFile = await pick('Choose the certificate (PEM; a full chain is fine)', [
+        { name: 'Certificate', extensions: ['pem', 'crt', 'cer'] },
+        { name: 'All files', extensions: ['*'] },
+      ])
+      if (!certFile) return state()
+      const keyFile = await pick('Choose its private key (PEM, not password-protected)', [
+        { name: 'Private key', extensions: ['pem', 'key'] },
+        { name: 'All files', extensions: ['*'] },
+      ])
+      if (!keyFile) return state()
+      loadCustom(certFile, keyFile) // throws a readable message when they do not fit
+      settings = { ...settings, certFile, keyFile }
+      saveSettings(settings)
+      log(`Using your certificate: ${path.basename(certFile)}`)
+      if (server) await startServer()
+      else if (settings.https) prepareTls()
+      return state()
+    })
+    ipcMain.handle('use-self-signed', async () => {
+      settings = { ...settings, certFile: '', keyFile: '' }
+      saveSettings(settings)
+      if (server) await startServer()
+      else if (settings.https) prepareTls()
+      return state()
+    })
+    ipcMain.handle('renew-cert', async () => {
+      if (customCert()) throw new Error('You are using your own certificate. Renew it where it was issued.')
+      prepareTls(true)
+      if (server) await startServer()
+      return state()
+    })
+    ipcMain.handle('export-cert', async () => {
+      if (!tlsMaterial) throw new Error('There is no certificate yet. Turn on HTTPS first.')
+      const r = await dialog.showSaveDialog(win!, {
+        title: 'Save the certificate for your clients',
+        defaultPath: path.join(app.getPath('downloads'), 'gpt-bridge.crt'),
+        filters: [{ name: 'Certificate', extensions: ['crt', 'pem'] }],
+      })
+      if (r.canceled || !r.filePath) return state()
+      // Only the certificate, never the key: clients need nothing else to trust the server.
+      fs.writeFileSync(r.filePath, tlsMaterial.cert)
+      log(`Certificate saved: ${r.filePath}`)
       return state()
     })
     ipcMain.handle('set-auto-start', (_, enabled: boolean) => {

@@ -347,6 +347,61 @@ export function App() {
             )}
             <div className="mt-4 flex items-center justify-between gap-4 text-sm">
               <span className="min-w-0">
+                <span id="https-label" className="block">Use HTTPS</span>
+                <span className="block text-xs text-[#a5a8c8]">Encrypts the traffic between your apps and the bridge.</span>
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={s.settings.https}
+                aria-labelledby="https-label"
+                disabled={busy}
+                onClick={() => run(() => window.bridge.setSettings({ https: !s.settings.https }))}
+                className={`relative h-6 w-[42px] shrink-0 rounded-full transition disabled:opacity-50 ${s.settings.https ? 'bg-emerald-400' : 'bg-white/15'}`}
+              >
+                <span className={`absolute top-[3px] h-[18px] w-[18px] rounded-full bg-[#e8e9f3] transition-all ${s.settings.https ? 'left-[21px]' : 'left-[3px]'}`} />
+              </button>
+            </div>
+            {s.settings.https && s.tls && (
+              <div className={`${inset} mt-3 flex flex-col gap-1.5 px-3.5 py-3 text-xs text-[#a5a8c8]`}>
+                <div className="text-[#e8e9f3]">
+                  {s.tls.mode === 'custom' ? 'Your certificate' : 'Self-signed certificate (made by the app)'}
+                  <span className="text-[#a5a8c8]"> · valid until {s.tls.validTo.slice(0, 10)}</span>
+                </div>
+                <div className="truncate" title={s.tls.names.join(', ')}>For: {s.tls.names.join(', ')}</div>
+                <div className="truncate font-mono" title={s.tls.fingerprint}>SHA-256 {s.tls.fingerprint}</div>
+                {s.tls.mode === 'self-signed' && (
+                  <div>Clients must trust it: export it and add it to their trusted certificates, or pass it to the SDK.</div>
+                )}
+                {s.tls.missing.length > 0 && (
+                  <div className="text-amber-300">
+                    Not covered: {s.tls.missing.join(', ')}. Clients using these addresses get a certificate error. Renew to add them; clients
+                    must then trust the new certificate.
+                  </div>
+                )}
+                <div className="mt-1 flex flex-wrap gap-2">
+                  <button type="button" disabled={busy} onClick={() => run(() => window.bridge.exportCert())} className="rounded-lg border border-white/20 px-2.5 py-1 text-xs text-[#e8e9f3] hover:bg-white/10 disabled:opacity-50">
+                    Export certificate…
+                  </button>
+                  {s.tls.mode === 'custom' ? (
+                    <button type="button" disabled={busy} onClick={() => run(() => window.bridge.useSelfSigned())} className="rounded-lg border border-white/20 px-2.5 py-1 text-xs text-[#e8e9f3] hover:bg-white/10 disabled:opacity-50">
+                      Use self-signed
+                    </button>
+                  ) : (
+                    <>
+                      <button type="button" disabled={busy} onClick={() => run(() => window.bridge.renewCert())} className="rounded-lg border border-white/20 px-2.5 py-1 text-xs text-[#e8e9f3] hover:bg-white/10 disabled:opacity-50">
+                        Renew certificate
+                      </button>
+                      <button type="button" disabled={busy} onClick={() => run(() => window.bridge.chooseCert())} className="rounded-lg border border-white/20 px-2.5 py-1 text-xs text-[#e8e9f3] hover:bg-white/10 disabled:opacity-50">
+                        Use my own certificate…
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+            <div className="mt-4 flex items-center justify-between gap-4 text-sm">
+              <span className="min-w-0">
                 <span id="autostart-label" className="block">Start with system</span>
                 <span className="block text-xs text-[#a5a8c8]">
                   {s.autoStartSupported ? `Starts hidden in the ${isMac ? 'menu bar' : 'tray'} and runs the server.` : 'Available in the built app.'}

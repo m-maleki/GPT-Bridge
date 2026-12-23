@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import http from 'node:http'
+import https from 'node:https'
 import { type Tokens, isExpiring, refresh } from './auth'
 
 const BASE = 'https://chatgpt.com/backend-api/codex'
@@ -318,8 +319,9 @@ async function listModels(d: ProxyDeps): Promise<string[]> {
 
 // ---- HTTP server ------------------------------------------------------------------------------
 
-export function createProxy(d: ProxyDeps) {
-  return http.createServer(async (req, res) => {
+/** Plain HTTP, or HTTPS when a certificate and key are given. */
+export function createProxy(d: ProxyDeps, tls?: { cert: string; key: string }): http.Server | https.Server {
+  const handler: http.RequestListener = async (req, res) => {
     const cors = {
       'access-control-allow-origin': '*',
       'access-control-allow-headers': '*',
@@ -363,5 +365,6 @@ export function createProxy(d: ProxyDeps) {
       if (!res.headersSent) json(err.status ?? 500, { error: { message: err.message } })
       else res.end()
     }
-  })
+  }
+  return tls ? https.createServer({ cert: tls.cert, key: tls.key, minVersion: 'TLSv1.2' }, handler) : http.createServer(handler)
 }

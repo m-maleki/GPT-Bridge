@@ -115,6 +115,46 @@ Turn on **Share on local network** (off by default). The app then lists your
 network address, for example `http://192.168.1.20:8317/v1`. Friends use that
 address with the same API key. Only enable it on networks you trust.
 
+### HTTPS
+
+Turn on **Use HTTPS** to serve the API over TLS. The Base URL and network
+addresses then start with `https://`. Use it with **Share on local network**,
+so other devices on the network cannot read your requests.
+
+HTTPS encrypts the connection between your apps and the bridge. The computer
+that runs the bridge still sees every request in the clear.
+
+The app makes a **self-signed certificate** for `localhost`, `127.0.0.1`, this
+computer's name and its current network addresses, valid for 397 days. Its key
+is encrypted with the OS keystore, like the sign-in tokens. Clients have to
+trust the certificate once: press **Export certificate…** and then either:
+
+- **Trust it on the client computer:**
+  - **Windows:** double-click the `.crt` file, **Install Certificate** →
+    Current User → **Trusted Root Certification Authorities**.
+  - **macOS:** open it in Keychain Access and set it to **Always Trust**.
+  - **Linux:** copy it to `/usr/local/share/ca-certificates/` and run
+    `sudo update-ca-certificates`.
+- **Pass it to one tool only:**
+  - **Python:** `SSL_CERT_FILE=gpt-bridge.crt`, or
+    `OpenAI(..., http_client=httpx.Client(verify="gpt-bridge.crt"))`.
+  - **Node:** `NODE_EXTRA_CA_CERTS=gpt-bridge.crt`.
+  - **curl:** `curl --cacert gpt-bridge.crt ...`.
+
+The certificate is not a CA, so if its key leaks it can only impersonate the
+bridge, not other sites. Compare the SHA-256 fingerprint shown in the app with
+the one your client shows.
+
+The app does not change the certificate on its own when this computer gets a
+new address (VPNs and virtual adapters change address often), because every
+client would have to trust the new one again. Instead it lists the addresses
+the certificate does not cover. Press **Renew certificate** to include them.
+
+You can use your own certificate instead, for example from
+[mkcert](https://github.com/FiloSottile/mkcert) or Let's Encrypt for a domain:
+**Use my own certificate…** asks for the certificate (PEM, a full chain is
+fine) and its unencrypted private key.
+
 ### Settings
 
 Change the port in the app (1024–65535) and press **Apply**. **Generate new API key** replaces the API key.

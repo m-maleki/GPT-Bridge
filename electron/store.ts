@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { app, safeStorage } from 'electron'
 import type { Tokens } from './auth'
+import type { TlsMaterial } from './tls'
 
 export interface Settings {
   port: number
@@ -10,13 +11,23 @@ export interface Settings {
   lan: boolean
   /** Start with the operating system, hidden in the tray. The OS entry itself is managed by autostart.ts. */
   autoStart: boolean
+  /** Serve the API over HTTPS instead of plain HTTP. */
+  https: boolean
+  /** A certificate and key chosen by the user. Both empty means the app's own self-signed certificate. */
+  certFile: string
+  keyFile: string
 }
 
-const defaults = () => ({ port: 8317, lan: false, autoStart: false, apiKey: newKey() })
+const defaults = () => ({ port: 8317, lan: false, autoStart: false, https: false, certFile: '', keyFile: '', apiKey: newKey() })
 
 const dir = () => app.getPath('userData')
 const settingsFile = () => path.join(dir(), 'settings.json')
 const tokensFile = () => path.join(dir(), 'tokens.bin')
+const selfCertFile = () => path.join(dir(), 'tls-cert.pem')
+const selfKeyFile = () => path.join(dir(), 'tls-key.bin')
+
+const seal = (text: string) => (safeStorage.isEncryptionAvailable() ? safeStorage.encryptString(text) : Buffer.from(text))
+const unseal = (raw: Buffer) => (safeStorage.isEncryptionAvailable() ? safeStorage.decryptString(raw) : raw.toString('utf8'))
 
 export const newKey = () => 'sk-bridge-' + randomBytes(24).toString('hex')
 
@@ -37,9 +48,7 @@ export function saveSettings(s: Settings) {
 
 export function loadTokens(): Tokens | null {
   try {
-    const raw = fs.readFileSync(tokensFile())
-    const text = safeStorage.isEncryptionAvailable() ? safeStorage.decryptString(raw) : raw.toString('utf8')
-    return JSON.parse(text)
+    return JSON.parse(unseal(fs.readFileSync(tokensFile())))
   } catch {
     return null
   }
@@ -51,6 +60,20 @@ export function saveTokens(t: Tokens | null) {
     return
   }
   fs.mkdirSync(dir(), { recursive: true })
-  const text = JSON.stringify(t)
-  fs.writeFileSync(tokensFile(), safeStorage.isEncryptionAvailable() ? safeStorage.encryptString(text) : text)
+  fs.writeFileSync(tokensFile(), seal(JSON.stringify(t)))
+}
+
+/** The app's own self-signed certificate. The certificate is public; its key is encrypted like the tokens. */
+export function loadSelfSigned(): TlsMaterial | null {
+  try {
+    return { cert: fs.readFileSync(selfCertFile(), 'utf8'), key: unseal(fs.readFileSync(selfKeyFile())) }
+  } catch {
+    return null
+  }
+}
+
+export function saveSelfSigned(m: TlsMaterial) {
+  fs.mkdirSync(dir(), { recursive: true })
+  fs.writeFileSync(selfKeyFile(), seal(m.key))
+  fs.writeFileSync(selfCertFile(), m.cert)
 }

@@ -10,6 +10,10 @@ contextBridge.exposeInMainWorld('bridge', {
   setSettings: (s: unknown) => ipcRenderer.invoke('set-settings', s),
   setAutoStart: (enabled: boolean) => ipcRenderer.invoke('set-auto-start', enabled),
   regenKey: () => ipcRenderer.invoke('regen-key'),
+  chooseCert: () => ipcRenderer.invoke('choose-cert'),
+  useSelfSigned: () => ipcRenderer.invoke('use-self-signed'),
+  renewCert: () => ipcRenderer.invoke('renew-cert'),
+  exportCert: () => ipcRenderer.invoke('export-cert'),
   copy: (t: string) => ipcRenderer.invoke('copy', t),
   onLog: (cb: (line: string) => void) => {
     const h = (_: unknown, l: string) => cb(l)
