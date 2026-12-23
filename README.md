@@ -9,6 +9,7 @@ the models your plan already includes.
 - `POST /v1/chat/completions` (streaming) and `GET /v1/models`
 - Built-in test panel and a "Check all" probe that shows which models your account can use
 - Optional LAN sharing, with a local API key (`sk-bridge-…`)
+- Optional HTTPS, with a self-signed certificate the app makes (or your own)
 - Tokens are encrypted with the OS keystore (Electron `safeStorage`)
 
 > **Disclaimer:** unofficial, not affiliated with or endorsed by OpenAI. It
@@ -130,8 +131,14 @@ is encrypted with the OS keystore, like the sign-in tokens. Clients have to
 trust the certificate once: press **Export certificate…** and then either:
 
 - **Trust it on the client computer:**
-  - **Windows:** double-click the `.crt` file, **Install Certificate** →
-    Current User → **Trusted Root Certification Authorities**.
+  - **Windows:** double-click the `.crt` file and choose **Install Certificate** →
+    **Current User** → **Place all certificates in the following store** →
+    **Browse…** → **Trusted Root Certification Authorities**. Do not leave
+    *Automatically select the certificate store* on: Windows then puts a
+    self-signed certificate in *Intermediate Certification Authorities*, where it
+    is not trusted. Or in PowerShell:
+    `Import-Certificate -FilePath gpt-bridge.crt -CertStoreLocation Cert:\CurrentUser\Root`.
+    Restart the browser afterwards.
   - **macOS:** open it in Keychain Access and set it to **Always Trust**.
   - **Linux:** copy it to `/usr/local/share/ca-certificates/` and run
     `sudo update-ca-certificates`.
@@ -140,6 +147,23 @@ trust the certificate once: press **Export certificate…** and then either:
     `OpenAI(..., http_client=httpx.Client(verify="gpt-bridge.crt"))`.
   - **Node:** `NODE_EXTRA_CA_CERTS=gpt-bridge.crt`.
   - **curl:** `curl --cacert gpt-bridge.crt ...`.
+
+Which clients use which trust store matters: browsers, .NET and `curl` on Windows
+use the Windows store, but Node.js, Python and most SDKs ship their own list, so
+installing the certificate in Windows is not enough for them. Pass the file to
+them with the variables above.
+
+If a client still refuses the connection:
+
+- `SEC_E_UNTRUSTED_ROOT`, `self-signed certificate` or *Not secure* in the
+  browser: the certificate is not in a trusted store for that client (see above).
+- A name error such as `ERR_CERT_COMMON_NAME_INVALID`: the address you use is not
+  in the certificate. The app lists the addresses it does not cover; press
+  **Renew certificate**, export it again and install the new file.
+- It worked and then stopped: the certificate was renewed (or the app was
+  started from another copy with its own settings), so the installed file is an
+  old one. Compare the SHA-256 fingerprint in the app with the one in the
+  certificate details.
 
 The certificate is not a CA, so if its key leaks it can only impersonate the
 bridge, not other sites. Compare the SHA-256 fingerprint shown in the app with
