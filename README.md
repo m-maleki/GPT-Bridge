@@ -18,14 +18,14 @@ the models your plan already includes.
 
 ## Install
 
-Pre-built files are not published yet, so build it yourself (it takes a minute).
+Pre-built files are attached to each [release](https://github.com/m-maleki/GPT-Bridge/releases) (when one exists). Otherwise build it yourself (it takes a minute).
 You need [Node.js](https://nodejs.org) 22 or newer and Git.
 
 ### Windows
 
 ```powershell
-git clone <repo-url> gpt-bridge
-cd gpt-bridge
+git clone https://github.com/m-maleki/GPT-Bridge.git GPT-Bridge
+cd GPT-Bridge
 npm install
 npm run dist:win      # portable .exe in .\release
 ```
@@ -37,7 +37,7 @@ only for LAN sharing).
 ### macOS
 
 ```bash
-git clone <repo-url> gpt-bridge && cd gpt-bridge
+git clone https://github.com/m-maleki/GPT-Bridge.git GPT-Bridge && cd GPT-Bridge
 npm install
 npm run dist:mac      # .dmg and .zip in ./release (must be built on a Mac)
 ```
@@ -48,7 +48,7 @@ or run `xattr -cr "/Applications/GPT Bridge.app"`.
 ### Linux
 
 ```bash
-git clone <repo-url> gpt-bridge && cd gpt-bridge
+git clone https://github.com/m-maleki/GPT-Bridge.git GPT-Bridge && cd GPT-Bridge
 npm install
 npm run dist:linux    # AppImage and .deb in ./release
 chmod +x release/*.AppImage && ./release/*.AppImage
