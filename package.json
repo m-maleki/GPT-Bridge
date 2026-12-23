@@ -11,9 +11,9 @@
     "build": "tsc -b && vite build && node scripts/build-electron.mjs",
     "start": "electron .",
     "dist": "npm run dist:win",
-    "dist:win": "npm run build && electron-builder --win nsis portable",
-    "dist:mac": "npm run build && electron-builder --mac dmg zip",
-    "dist:linux": "npm run build && electron-builder --linux AppImage deb"
+    "dist:win": "npm run build && electron-builder --win nsis portable --publish never",
+    "dist:mac": "npm run build && electron-builder --mac dmg zip --publish never",
+    "dist:linux": "npm run build && electron-builder --linux AppImage deb --publish never"
   },
   "dependencies": {
     "react": "19.3.1",
