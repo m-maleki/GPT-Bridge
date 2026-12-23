@@ -1,0 +1,367 @@
+import { useEffect, useRef, useState } from 'react'
+import type { BridgeState } from './bridge.d'
+
+const card = 'rounded-[20px] border border-white/10 bg-white/5 p-5 backdrop-blur'
+const label = 'text-xs font-semibold uppercase tracking-[1.4px] text-[#a5a8c8]'
+const inset = 'rounded-xl bg-black/35 border border-white/10'
+const ghost = 'rounded-[10px] border border-white/20 px-3.5 py-2 text-[13px] text-[#e8e9f3] transition hover:bg-white/10 disabled:opacity-50'
+const grad = 'rounded-lg bg-gradient-to-br from-[#7c5cff] to-[#22d3ee] px-3 py-1.5 text-xs font-semibold text-[#0a0a14] hover:brightness-110'
+
+function CopyBtn({ value }: { value: string }) {
+  const [done, setDone] = useState(false)
+  return (
+    <button
+      type="button"
+      onClick={async () => {
+        await window.bridge.copy(value)
+        setDone(true)
+        setTimeout(() => setDone(false), 1200)
+      }}
+      className={grad}
+    >
+      {done ? 'Copied ✓' : 'Copy'}
+    </button>
+  )
+}
+
+function Row({ name, value, secret }: { name: string; value: string; secret?: boolean }) {
+  const [show, setShow] = useState(!secret)
+  return (
+    <div className={`${inset} flex items-center gap-3 px-3.5 py-3`}>
+      <span className="w-[70px] shrink-0 text-xs text-[#a5a8c8]">{name}</span>
+      <span className="min-w-0 flex-1 truncate font-mono text-[13px]">{show ? value : value.slice(0, 10) + '•'.repeat(14)}</span>
+      {secret && (
+        <button type="button" onClick={() => setShow(!show)} className="text-xs text-[#a5a8c8] hover:text-white">
+          {show ? 'Hide' : 'Show'}
+        </button>
+      )}
+      <CopyBtn value={value} />
+    </div>
+  )
+}
+
+function TestCard({ s }: { s: BridgeState }) {
+  const [msg, setMsg] = useState('Say hello in one short sentence.')
+  const [model, setModel] = useState('')
+  const [models, setModels] = useState<string[]>([])
+  const [out, setOut] = useState('')
+  const [err, setErr] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [ms, setMs] = useState<number | null>(null)
+  const [probe, setProbe] = useState<Record<string, 'ok' | 'no' | '...'>>({})
+  const [probing, setProbing] = useState(false)
+  const auth = { Authorization: `Bearer ${s.settings.apiKey}` }
+
+  useEffect(() => {
+    if (!s.running) return setModels([])
+    fetch(`${s.baseUrl}/models`, { headers: auth })
+      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then((j: { data: { id: string }[] }) => {
+        const ids = j.data.map((m) => m.id)
+        setModels(ids)
+        setModel((m) => (ids.includes(m) ? m : (ids[0] ?? m)))
+      })
+      .catch(() => setModels([]))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [s.running, s.baseUrl, s.settings.apiKey])
+
+  const checkAll = async () => {
+    setProbing(true)
+    setProbe({})
+    for (const m of models) {
+      setProbe((p) => ({ ...p, [m]: '...' }))
+      const ac = new AbortController()
+      let ok = false
+      try {
+        const r = await fetch(`${s.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: m, stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+          signal: ac.signal,
+        })
+        ok = r.ok
+        ac.abort()
+      } catch {
+        /* aborted or failed */
+      }
+      setProbe((p) => ({ ...p, [m]: ok ? 'ok' : 'no' }))
+    }
+    setProbing(false)
+  }
+
+  const send = async () => {
+    setLoading(true)
+    setErr('')
+    setOut('')
+    setMs(null)
+    const t0 = performance.now()
+    try {
+      const r = await fetch(`${s.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, stream: true, messages: [{ role: 'user', content: msg }] }),
+      })
+      if (!r.ok) {
+        const t = await r.text()
+        let m = t
+        try {
+          m = JSON.parse(t).error?.message ?? t
+        } catch {
+          /* keep raw */
+        }
+        throw new Error(`${r.status}: ${m}`.slice(0, 400))
+      }
+      const reader = r.body!.getReader()
+      const dec = new TextDecoder()
+      let buf = ''
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += dec.decode(value, { stream: true })
+        let i
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const line = buf.slice(0, i).replace(/^data:\s*/, '')
+          buf = buf.slice(i + 2)
+          if (!line || line === '[DONE]') continue
+          const j = JSON.parse(line)
+          if (j.error) throw new Error(j.error.message)
+          const d = j.choices?.[0]?.delta?.content
+          if (d) setOut((o) => o + d)
+        }
+      }
+      setMs(Math.round(performance.now() - t0))
+    } catch (e) {
+      setErr(e instanceof TypeError ? 'Cannot reach the server. Is it running?' : (e as Error).message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const ok = Object.values(probe).filter((v) => v === 'ok').length
+  const no = Object.values(probe).filter((v) => v === 'no').length
+  const asked = msg
+  return (
+    <div className={`${card} flex min-h-0 flex-1 flex-col gap-3.5`}>
+      <div className="flex items-center justify-between gap-3">
+        <div className={label}>Test</div>
+        <div className="flex items-center gap-3 text-xs">
+          {probing ? (
+            <span className="text-[#a5a8c8]">Checking {Object.keys(probe).length}/{models.length}…</span>
+          ) : Object.keys(probe).length > 0 ? (
+            <span className="text-emerald-400">✓ {ok} work · {no} unavailable</span>
+          ) : null}
+          <button type="button" disabled={probing || !s.running || !models.length} onClick={() => void checkAll()} className="rounded-lg border border-white/20 px-2.5 py-1 text-xs hover:bg-white/10 disabled:opacity-50">
+            Check all
+          </button>
+        </div>
+      </div>
+      <div className="flex gap-2.5">
+        <select
+          value={model}
+          onChange={(e) => setModel(e.target.value)}
+          aria-label="Model"
+          className={`${inset} w-44 px-2.5 py-2 font-mono text-[13px] text-[#e8e9f3]`}
+        >
+          {models.map((m) => (
+            <option key={m} value={m} className="bg-[#14142a]">
+              {probe[m] === 'ok' ? '✓ ' : probe[m] === 'no' ? '✗ ' : ''}{m}
+            </option>
+          ))}
+        </select>
+        <input
+          value={msg}
+          onChange={(e) => setMsg(e.target.value)}
+          onKeyDown={(e) => e.key === 'Enter' && !loading && msg.trim() && s.running && void send()}
+          aria-label="Test message"
+          className={`${inset} min-w-0 flex-1 px-3 py-2 text-[13px] text-[#e8e9f3]`}
+        />
+        <button
+          type="button"
+          disabled={loading || !s.running || !msg.trim()}
+          onClick={() => void send()}
+          className="rounded-[10px] bg-emerald-400 px-[18px] text-[13px] font-bold text-[#06281c] hover:bg-emerald-300 disabled:opacity-50"
+        >
+          {loading ? 'Sending…' : 'Send'}
+        </button>
+      </div>
+      <div className="flex min-h-0 flex-1 flex-col justify-end gap-2.5 overflow-hidden">
+        {(out || err || loading || ms !== null) && (
+          <div className="max-w-[70%] self-end rounded-[16px_16px_4px_16px] bg-gradient-to-br from-[#7c5cff] to-[#5b8def] px-3.5 py-2.5 text-sm">{asked}</div>
+        )}
+        {(out || err) && (
+          <div className={`max-w-[85%] self-start overflow-hidden whitespace-pre-wrap rounded-[16px_16px_16px_4px] px-3.5 py-3 text-sm leading-relaxed ${err ? 'bg-red-500/15 text-red-300' : 'bg-white/10'}`}>{err || out}</div>
+        )}
+        {!out && !err && !loading && ms === null && (
+          <div className="text-sm text-[#a5a8c8]">{s.running ? 'The reply appears here.' : 'Start the server to run a test.'}</div>
+        )}
+        {ms !== null && !err && <div className="text-xs text-emerald-400">✓ Works — answered in {(ms / 1000).toFixed(1)}s</div>}
+      </div>
+    </div>
+  )
+}
+
+export function App() {
+  const [s, setS] = useState<BridgeState | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [logs, setLogs] = useState<string[]>([])
+  const [port, setPort] = useState('')
+  const logRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    void window.bridge.state().then((st) => {
+      setS(st)
+      setPort(String(st.settings.port))
+    })
+    return window.bridge.onLog((l) => setLogs((p) => [...p.slice(-39), l]))
+  }, [])
+  useEffect(() => {
+    logRef.current?.scrollTo(0, logRef.current.scrollHeight)
+  }, [logs])
+
+  const run = async (fn: () => Promise<BridgeState | void>) => {
+    setBusy(true)
+    setError('')
+    try {
+      const r = await fn()
+      if (r) {
+        setS(r)
+        setPort(String(r.settings.port))
+      }
+    } catch (e) {
+      setError(String((e as Error).message).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (!s) return null
+  const portNum = Number(port)
+  const portValid = Number.isInteger(portNum) && portNum >= 1024 && portNum <= 65535
+  const portChanged = portNum !== s.settings.port
+  const apply = () => run(() => window.bridge.setSettings({ port: portNum, lan: s.settings.lan }))
+  const initial = (s.account?.email || 'G')[0].toUpperCase()
+
+  return (
+    <div
+      dir="ltr"
+      className="flex h-full flex-col gap-4 overflow-hidden bg-[#0a0a14] bg-[radial-gradient(600px_420px_at_8%_0%,rgba(124,92,255,.35),transparent_70%),radial-gradient(560px_400px_at_100%_100%,rgba(34,211,238,.25),transparent_70%)] px-8 pb-6 pt-0 text-[#e8e9f3]"
+    >
+      <header className="app-drag flex h-12 shrink-0 items-center justify-between pe-[140px]">
+        <div className="flex items-center gap-3">
+          <div className="flex h-[38px] w-[38px] items-center justify-center rounded-xl bg-gradient-to-br from-[#7c5cff] to-[#22d3ee]">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0a0a14" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true">
+              <path d="M3 17c3-8 15-8 18 0M3 17h18M8 12.5V17M16 12.5V17M12 11V17" />
+            </svg>
+          </div>
+          <h1 className="text-xl font-bold tracking-tight">GPT Bridge</h1>
+        </div>
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5 rounded-full border border-white/10 bg-white/5 px-3.5 py-2 text-[13px]">
+            <span className={`orb h-[9px] w-[9px] rounded-full ${s.running ? 'bg-emerald-400' : 'bg-slate-500'}`} />
+            {s.running ? `Server running · :${s.settings.port}` : 'Server stopped'}
+          </div>
+          <button
+            type="button"
+            disabled={busy || !s.account}
+            onClick={() => run(() => (s.running ? window.bridge.stop() : window.bridge.start()))}
+            className={s.running ? ghost : 'rounded-[10px] bg-emerald-400 px-4 py-2 text-[13px] font-bold text-[#06281c] hover:bg-emerald-300 disabled:opacity-50'}
+          >
+            {s.running ? 'Stop' : 'Start'}
+          </button>
+        </div>
+      </header>
+
+      {(error || s.serverError) && <div className="shrink-0 truncate rounded-xl border border-red-400/30 bg-red-500/15 px-4 py-2.5 text-sm text-red-300">{error || s.serverError}</div>}
+
+      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,5fr)_minmax(0,7fr)] gap-5">
+        <div className="flex min-h-0 flex-col gap-5">
+          <section className={card}>
+            <div className={label}>ChatGPT account</div>
+            {s.account ? (
+              <div className="mt-4 flex items-center gap-3.5">
+                <div className="flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-pink-400 to-[#7c5cff] font-bold">{initial}</div>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-semibold">{s.account.email || 'Connected'}</div>
+                  {s.account.plan && <div className="mt-0.5 text-[13px] text-[#a5a8c8]">Plan: {s.account.plan}</div>}
+                </div>
+                <button type="button" disabled={busy} onClick={() => run(() => window.bridge.logout())} className={ghost}>Sign out</button>
+              </div>
+            ) : (
+              <div className="mt-4 flex items-center gap-3.5">
+                <p className="flex-1 text-[13px] text-[#a5a8c8]">Your browser will open. Sign in with your ChatGPT account (a paid plan is required).</p>
+                {busy ? (
+                  <button type="button" onClick={() => window.bridge.cancelLogin()} className={ghost}>Cancel</button>
+                ) : (
+                  <button type="button" onClick={() => run(() => window.bridge.login())} className="shrink-0 rounded-[10px] bg-gradient-to-br from-[#7c5cff] to-[#22d3ee] px-4 py-2 text-[13px] font-semibold text-[#0a0a14] hover:brightness-110">
+                    Sign in with ChatGPT
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
+
+          <section className={card}>
+            <div className={label}>Settings</div>
+            <div className="mt-4 flex items-center justify-between text-sm">
+              <span>Port</span>
+              <span className="flex gap-2">
+                <input
+                  inputMode="numeric"
+                  aria-label="Port"
+                  value={port}
+                  onChange={(e) => setPort(e.target.value.replace(/\D/g, ''))}
+                  onKeyDown={(e) => e.key === 'Enter' && portValid && portChanged && void apply()}
+                  className={`${inset} w-24 px-3 py-1.5 font-mono ${portValid ? '' : '!border-red-400'}`}
+                />
+                <button type="button" disabled={busy || !portValid || !portChanged} onClick={() => void apply()} className="rounded-[10px] bg-white/10 px-3.5 py-1.5 text-[13px] hover:bg-white/20 disabled:opacity-50">
+                  Apply
+                </button>
+              </span>
+            </div>
+            <div className="mt-4 flex items-center justify-between text-sm">
+              <span id="lan-label">Share on local network</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={s.settings.lan}
+                aria-labelledby="lan-label"
+                onClick={() => run(() => window.bridge.setSettings({ port: s.settings.port, lan: !s.settings.lan }))}
+                className={`relative h-6 w-[42px] rounded-full transition ${s.settings.lan ? 'bg-emerald-400' : 'bg-white/15'}`}
+              >
+                <span className={`absolute top-[3px] h-[18px] w-[18px] rounded-full bg-[#e8e9f3] transition-all ${s.settings.lan ? 'left-[21px]' : 'left-[3px]'}`} />
+              </button>
+            </div>
+            {s.settings.lan && (
+              <div className="mt-3 flex flex-col gap-2">
+                {s.lanUrls.length ? s.lanUrls.map((u) => <Row key={u} name="Network" value={u} />) : <div className="text-xs text-[#a5a8c8]">No network address found.</div>}
+                {!s.running && <div className="text-xs text-[#a5a8c8]">Applies after the server is started.</div>}
+              </div>
+            )}
+            <button type="button" onClick={() => run(() => window.bridge.regenKey())} className="mt-4 text-[13px] text-[#a5a8c8] underline hover:text-white">
+              Generate new API key
+            </button>
+          </section>
+
+          <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[20px] border border-white/10 bg-black/35 p-5">
+            <div className={`${label} mb-2`}>Activity</div>
+            <div ref={logRef} className="flex min-h-0 flex-1 flex-col justify-end overflow-hidden font-mono text-xs leading-[1.9] text-[#9fa3c4]">
+              {logs.length ? logs.slice(-12).map((l, i) => <div key={i} className="truncate"><span className="text-cyan-400">●</span> {l}</div>) : <span>No activity yet</span>}
+            </div>
+          </section>
+        </div>
+
+        <div className="flex min-h-0 flex-col gap-5">
+          <section className={card}>
+            <div className={label}>Connect your app</div>
+            <div className="mt-3.5 flex flex-col gap-2.5">
+              <Row name="Base URL" value={s.baseUrl} />
+              <Row name="API key" value={s.settings.apiKey} secret />
+            </div>
+          </section>
+          <TestCard s={s} />
+        </div>
+      </div>
+    </div>
+  )
+}
