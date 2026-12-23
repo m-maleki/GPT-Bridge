@@ -214,7 +214,13 @@ export function App() {
       setS(st)
       setPort(String(st.settings.port))
     })
-    return window.bridge.onLog((l) => setLogs((p) => [...p.slice(-39), l]))
+    const offLog = window.bridge.onLog((l) => setLogs((p) => [...p.slice(-39), l]))
+    // The tray menu can start or stop the server while this window is open.
+    const offState = window.bridge.onState(setS)
+    return () => {
+      offLog()
+      offState()
+    }
   }, [])
   useEffect(() => {
     logRef.current?.scrollTo(0, logRef.current.scrollHeight)
@@ -339,6 +345,25 @@ export function App() {
                 {!s.running && <div className="text-xs text-[#a5a8c8]">Applies after the server is started.</div>}
               </div>
             )}
+            <div className="mt-4 flex items-center justify-between gap-4 text-sm">
+              <span className="min-w-0">
+                <span id="autostart-label" className="block">Start with system</span>
+                <span className="block text-xs text-[#a5a8c8]">
+                  {s.autoStartSupported ? `Starts hidden in the ${isMac ? 'menu bar' : 'tray'} and runs the server.` : 'Available in the built app.'}
+                </span>
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={s.settings.autoStart}
+                aria-labelledby="autostart-label"
+                disabled={busy || !s.autoStartSupported}
+                onClick={() => run(() => window.bridge.setAutoStart(!s.settings.autoStart))}
+                className={`relative h-6 w-[42px] shrink-0 rounded-full transition disabled:opacity-50 ${s.settings.autoStart ? 'bg-emerald-400' : 'bg-white/15'}`}
+              >
+                <span className={`absolute top-[3px] h-[18px] w-[18px] rounded-full bg-[#e8e9f3] transition-all ${s.settings.autoStart ? 'left-[21px]' : 'left-[3px]'}`} />
+              </button>
+            </div>
             <button type="button" onClick={() => run(() => window.bridge.regenKey())} className="mt-4 text-[13px] text-[#a5a8c8] underline hover:text-white">
               Generate new API key
             </button>

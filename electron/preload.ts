@@ -8,11 +8,17 @@ contextBridge.exposeInMainWorld('bridge', {
   start: () => ipcRenderer.invoke('start'),
   stop: () => ipcRenderer.invoke('stop'),
   setSettings: (s: unknown) => ipcRenderer.invoke('set-settings', s),
+  setAutoStart: (enabled: boolean) => ipcRenderer.invoke('set-auto-start', enabled),
   regenKey: () => ipcRenderer.invoke('regen-key'),
   copy: (t: string) => ipcRenderer.invoke('copy', t),
   onLog: (cb: (line: string) => void) => {
     const h = (_: unknown, l: string) => cb(l)
     ipcRenderer.on('log', h)
     return () => ipcRenderer.off('log', h)
+  },
+  onState: (cb: (state: unknown) => void) => {
+    const h = (_: unknown, s: unknown) => cb(s)
+    ipcRenderer.on('state', h)
+    return () => ipcRenderer.off('state', h)
   },
 })

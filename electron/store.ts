@@ -8,7 +8,11 @@ export interface Settings {
   port: number
   apiKey: string
   lan: boolean
+  /** Start with the operating system, hidden in the tray. The OS entry itself is managed by autostart.ts. */
+  autoStart: boolean
 }
+
+const defaults = () => ({ port: 8317, lan: false, autoStart: false, apiKey: newKey() })
 
 const dir = () => app.getPath('userData')
 const settingsFile = () => path.join(dir(), 'settings.json')
@@ -18,9 +22,9 @@ export const newKey = () => 'sk-bridge-' + randomBytes(24).toString('hex')
 
 export function loadSettings(): Settings {
   try {
-    return { port: 8317, lan: false, apiKey: newKey(), ...JSON.parse(fs.readFileSync(settingsFile(), 'utf8')) }
+    return { ...defaults(), ...JSON.parse(fs.readFileSync(settingsFile(), 'utf8')) }
   } catch {
-    const s: Settings = { port: 8317, lan: false, apiKey: newKey() }
+    const s: Settings = defaults()
     saveSettings(s)
     return s
   }
