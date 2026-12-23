@@ -16,20 +16,59 @@ the models your plan already includes.
 > account, for personal testing, and make sure that fits OpenAI's terms. Use at
 > your own risk.
 
-## Run from source
+## Install
+
+Pre-built files are not published yet, so build it yourself (it takes a minute).
+You need [Node.js](https://nodejs.org) 22 or newer and Git.
+
+### Windows
+
+```powershell
+git clone <repo-url> gpt-bridge
+cd gpt-bridge
+npm install
+npm run dist:win      # portable .exe in .\release
+```
+
+Double-click the `.exe`. If SmartScreen warns, choose **More info → Run anyway**.
+On first start Windows Firewall may ask about network access: allow it (needed
+only for LAN sharing).
+
+### macOS
+
+```bash
+git clone <repo-url> gpt-bridge && cd gpt-bridge
+npm install
+npm run dist:mac      # .dmg and .zip in ./release (must be built on a Mac)
+```
+
+The app is not signed. The first time, right-click the app → **Open** → **Open**,
+or run `xattr -cr "/Applications/GPT Bridge.app"`.
+
+### Linux
+
+```bash
+git clone <repo-url> gpt-bridge && cd gpt-bridge
+npm install
+npm run dist:linux    # AppImage and .deb in ./release
+chmod +x release/*.AppImage && ./release/*.AppImage
+# or: sudo apt install ./release/*.deb
+```
+
+If the AppImage does not start, install FUSE (`sudo apt install libfuse2`).
+
+### Run from source (any OS)
 
 ```bash
 npm install
 npm run dev
 ```
 
-Port `1455` must be free during sign-in (OAuth callback).
-
 ## Use it
 
-1. Click **Sign in with ChatGPT** and finish in the browser.
+1. Click **Sign in with ChatGPT** and finish in the browser. Port `1455` must be free during sign-in.
 2. Click **Start**.
-3. In your tool set Base URL to the one shown, and the API key to the shown key:
+3. In your tool set Base URL and API key to the values shown in the app:
 
 ```bash
 curl http://127.0.0.1:8317/v1/chat/completions \
@@ -38,13 +77,21 @@ curl http://127.0.0.1:8317/v1/chat/completions \
   -d '{"model":"gpt-6-luna","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-## Build
+### Cursor / SDKs
 
-```bash
-npm run dist   # Windows portable .exe in ./release
-```
+- **OpenAI SDK (Python):** `OpenAI(base_url="http://127.0.0.1:8317/v1", api_key="<your key>")`
+- **OpenAI SDK (JS):** `new OpenAI({ baseURL: "http://127.0.0.1:8317/v1", apiKey: "<your key>" })`
+- **Cursor / other apps:** set the OpenAI base URL override and the API key to the same values.
 
-macOS/Linux packaging targets are not set up yet (PRs welcome).
+### Share on your network
+
+Turn on **Share on local network** (off by default). The app then lists your
+network address, for example `http://192.168.1.20:8317/v1`. Friends use that
+address with the same API key. Only enable it on networks you trust.
+
+### Settings
+
+Change the port in the app (1024–65535) and press **Apply**. **New key** replaces the API key.
 
 ## License
 

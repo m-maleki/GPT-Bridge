@@ -70,8 +70,9 @@ function createWindow() {
     minHeight: 600,
     backgroundColor: '#0a0a14',
     autoHideMenuBar: true,
-    titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#0a0a14', symbolColor: '#e8e9f3', height: 48 },
+    ...(process.platform === 'darwin'
+      ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 16, y: 16 } }
+      : { titleBarStyle: 'hidden' as const, titleBarOverlay: { color: '#0a0a14', symbolColor: '#e8e9f3', height: 48 } }),
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true },
   })
   if (process.env.VITE_DEV_URL) void win.loadURL(process.env.VITE_DEV_URL)

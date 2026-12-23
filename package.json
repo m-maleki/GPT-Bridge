@@ -10,7 +10,10 @@
     "dev": "node scripts/dev.mjs",
     "build": "tsc -b && vite build && node scripts/build-electron.mjs",
     "start": "electron .",
-    "dist": "npm run build && electron-builder --win portable"
+    "dist": "npm run build && electron-builder --win portable",
+    "dist:win": "npm run build && electron-builder --win portable",
+    "dist:mac": "npm run build && electron-builder --mac dmg zip",
+    "dist:linux": "npm run build && electron-builder --linux AppImage deb"
   },
   "dependencies": {
     "react": "19.3.1",
@@ -28,5 +31,36 @@
     "tailwindcss": "4.3.5",
     "typescript": "7.1.2",
     "vite": "8.4.5"
+  },
+  "author": "GPT Bridge contributors",
+  "build": {
+    "appId": "dev.gptbridge.app",
+    "productName": "GPT Bridge",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**",
+      "dist-electron/**",
+      "package.json"
+    ],
+    "win": {
+      "target": "portable"
+    },
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": [
+        "dmg",
+        "zip"
+      ]
+    },
+    "linux": {
+      "category": "Development",
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "maintainer": "GPT Bridge contributors"
+    }
   }
 }

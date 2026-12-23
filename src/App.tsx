@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { BridgeState } from './bridge.d'
 
+const isMac = /Mac/i.test(navigator.userAgent)
 const card = 'rounded-[20px] border border-white/10 bg-white/5 p-5 backdrop-blur'
 const label = 'text-xs font-semibold uppercase tracking-[1.4px] text-[#a5a8c8]'
 const inset = 'rounded-xl bg-black/35 border border-white/10'
@@ -247,7 +248,7 @@ export function App() {
       dir="ltr"
       className="flex h-full flex-col gap-4 overflow-hidden bg-[#0a0a14] bg-[radial-gradient(600px_420px_at_8%_0%,rgba(124,92,255,.35),transparent_70%),radial-gradient(560px_400px_at_100%_100%,rgba(34,211,238,.25),transparent_70%)] px-8 pb-6 pt-0 text-[#e8e9f3]"
     >
-      <header className="app-drag flex h-12 shrink-0 items-center justify-between pe-[140px]">
+      <header className={`app-drag flex h-12 shrink-0 items-center justify-between ${isMac ? 'ps-[72px]' : 'pe-[140px]'}`}>
         <div className="flex items-center gap-3">
           <div className="flex h-[38px] w-[38px] items-center justify-center rounded-xl bg-gradient-to-br from-[#7c5cff] to-[#22d3ee]">
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0a0a14" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true">
