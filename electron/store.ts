@@ -16,9 +16,11 @@ export interface Settings {
   /** A certificate and key chosen by the user. Both empty means the app's own self-signed certificate. */
   certFile: string
   keyFile: string
+  /** Let the model make images in chat replies (it is offered the image tool on every chat request). */
+  imagesInChat: boolean
 }
 
-const defaults = () => ({ port: 8317, lan: false, autoStart: false, https: false, certFile: '', keyFile: '', apiKey: newKey() })
+const defaults = () => ({ port: 8317, lan: false, autoStart: false, https: false, certFile: '', keyFile: '', imagesInChat: true, apiKey: newKey() })
 
 const dir = () => app.getPath('userData')
 const settingsFile = () => path.join(dir(), 'settings.json')

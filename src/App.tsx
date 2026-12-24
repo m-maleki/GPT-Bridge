@@ -46,6 +46,7 @@ function TestCard({ s }: { s: BridgeState }) {
   const [model, setModel] = useState('')
   const [models, setModels] = useState<string[]>([])
   const [out, setOut] = useState('')
+  const [imgs, setImgs] = useState<string[]>([])
   const [err, setErr] = useState('')
   const [loading, setLoading] = useState(false)
   const [ms, setMs] = useState<number | null>(null)
@@ -94,6 +95,7 @@ function TestCard({ s }: { s: BridgeState }) {
     setLoading(true)
     setErr('')
     setOut('')
+    setImgs([])
     setMs(null)
     const t0 = performance.now()
     try {
@@ -121,12 +123,18 @@ function TestCard({ s }: { s: BridgeState }) {
         buf += dec.decode(value, { stream: true })
         let i
         while ((i = buf.indexOf('\n\n')) >= 0) {
-          const line = buf.slice(0, i).replace(/^data:\s*/, '')
+          const block = buf.slice(0, i)
           buf = buf.slice(i + 2)
+          // Lines starting with ':' are keep-alives the server sends while an image is being made.
+          if (!block.startsWith('data:')) continue
+          const line = block.replace(/^data:\s*/, '')
           if (!line || line === '[DONE]') continue
           const j = JSON.parse(line)
           if (j.error) throw new Error(j.error.message)
-          const d = j.choices?.[0]?.delta?.content
+          const delta = j.choices?.[0]?.delta
+          // Images come in `images`; the same picture is also in the text as Markdown, which is dropped here.
+          for (const im of delta?.images ?? []) setImgs((p) => [...p, im.image_url.url])
+          const d = delta?.content?.replace(/!\[[^\]]*\]\(data:image\/[^)\s]+\)\s*/g, '')
           if (d) setOut((o) => o + d)
         }
       }
@@ -186,13 +194,21 @@ function TestCard({ s }: { s: BridgeState }) {
         </button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col justify-end gap-2.5 overflow-hidden">
-        {(out || err || loading || ms !== null) && (
+        {(out || imgs.length > 0 || err || loading || ms !== null) && (
           <div className="max-w-[70%] self-end rounded-[16px_16px_4px_16px] bg-gradient-to-br from-[#7c5cff] to-[#5b8def] px-3.5 py-2.5 text-sm">{asked}</div>
         )}
-        {(out || err) && (
-          <div className={`max-w-[85%] self-start overflow-hidden whitespace-pre-wrap rounded-[16px_16px_16px_4px] px-3.5 py-3 text-sm leading-relaxed ${err ? 'bg-red-500/15 text-red-300' : 'bg-white/10'}`}>{err || out}</div>
+        {imgs.length > 0 && (
+          <div className="flex min-h-0 shrink gap-2.5 self-start overflow-hidden">
+            {imgs.map((src, i) => (
+              <img key={i} src={src} alt={`Generated image ${i + 1}`} className="max-h-[260px] min-h-0 rounded-xl border border-white/10 object-contain" />
+            ))}
+          </div>
         )}
-        {!out && !err && !loading && ms === null && (
+        {(out.trim() || err) && (
+          <div className={`max-w-[85%] self-start overflow-hidden whitespace-pre-wrap rounded-[16px_16px_16px_4px] px-3.5 py-3 text-sm leading-relaxed ${err ? 'bg-red-500/15 text-red-300' : 'bg-white/10'}`}>{err || out.trim()}</div>
+        )}
+        {loading && !out && !imgs.length && <div className="text-xs text-[#a5a8c8]">Waiting for the reply… an image can take a minute.</div>}
+        {!out && !imgs.length && !err && !loading && ms === null && (
           <div className="text-sm text-[#a5a8c8]">{s.running ? 'The reply appears here.' : 'Start the server to run a test.'}</div>
         )}
         {ms !== null && !err && <div className="text-xs text-emerald-400">✓ Works — answered in {(ms / 1000).toFixed(1)}s</div>}
@@ -400,6 +416,23 @@ export function App() {
                 </div>
               </div>
             )}
+            <div className="mt-4 flex items-center justify-between gap-4 text-sm">
+              <span className="min-w-0">
+                <span id="images-label" className="block">Images in chat</span>
+                <span className="block text-xs text-[#a5a8c8]">Lets the model draw a picture when someone asks for one.</span>
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={s.settings.imagesInChat}
+                aria-labelledby="images-label"
+                disabled={busy}
+                onClick={() => run(() => window.bridge.setSettings({ imagesInChat: !s.settings.imagesInChat }))}
+                className={`relative h-6 w-[42px] shrink-0 rounded-full transition disabled:opacity-50 ${s.settings.imagesInChat ? 'bg-emerald-400' : 'bg-white/15'}`}
+              >
+                <span className={`absolute top-[3px] h-[18px] w-[18px] rounded-full bg-[#e8e9f3] transition-all ${s.settings.imagesInChat ? 'left-[21px]' : 'left-[3px]'}`} />
+              </button>
+            </div>
             <div className="mt-4 flex items-center justify-between gap-4 text-sm">
               <span className="min-w-0">
                 <span id="autostart-label" className="block">Start with system</span>

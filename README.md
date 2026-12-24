@@ -5,11 +5,11 @@ A small desktop app that signs in to your **ChatGPT account** and exposes a
 the models your plan already includes.
 
 - Sign in with ChatGPT (browser OAuth, no password stored)
-- Local server at `http://127.0.0.1:8317/v1` (port is configurable)
-- `POST /v1/chat/completions` (streaming) and `GET /v1/models`
-- Built-in test panel and a "Check all" probe that shows which models your account can use
-- Optional LAN sharing, with a local API key (`sk-bridge-…`)
-- Optional HTTPS, with a self-signed certificate the app makes (or your own)
+- `POST /v1/chat/completions` (streaming), `GET /v1/models`
+- Images: `POST /v1/images/generations`, `POST /v1/images/edits`, and images in chat
+- Built-in test panel and a **Check all** probe for the models your account can use
+- Optional LAN sharing with a local API key, and optional HTTPS
+- Runs in the tray, can start with the system
 - Tokens are encrypted with the OS keystore (Electron `safeStorage`)
 
 > **Disclaimer:** unofficial, not affiliated with or endorsed by OpenAI. It
@@ -19,83 +19,27 @@ the models your plan already includes.
 
 ## Download
 
-Ready-made files are attached to each
-[release](https://github.com/m-maleki/GPT-Bridge/releases/latest):
+Get the file for your system from the
+[latest release](https://github.com/m-maleki/GPT-Bridge/releases/latest):
 
-| System | File | What it is |
-| --- | --- | --- |
-| Windows | `GPT-Bridge-Setup-<version>.exe` | Installer. Per-user, no admin rights needed. Adds a Start Menu entry and an uninstaller. |
-| Windows | `GPT-Bridge-Portable-<version>.exe` | Single file, nothing to install. Run it from anywhere, delete it to remove it. |
-| macOS | `GPT Bridge-<version>.dmg` (or `.zip`) | Unsigned app. See the macOS notes below. |
-| Linux | `GPT-Bridge-<version>.AppImage` or `.deb` | AppImage runs anywhere. The `.deb` is for Debian/Ubuntu. |
+| System | File |
+| --- | --- |
+| Windows | `GPT-Bridge-Setup-<version>.exe` (installer, no admin needed) or `GPT-Bridge-Portable-<version>.exe` (single file) |
+| macOS | `GPT Bridge-<version>.dmg` or `.zip` |
+| Linux | `GPT-Bridge-<version>.AppImage` or `.deb` |
 
-If there is no release yet, build it yourself with the steps below.
+The files are not code-signed:
 
-### Windows
-
-**Installer:** double-click `GPT-Bridge-Setup-<version>.exe`. It installs for
-your user only and starts the app when it finishes.
-
-**Portable:** double-click `GPT-Bridge-Portable-<version>.exe`. Your settings
-and sign-in are stored in your user profile, not next to the file, so you can
-move or update the file freely.
-
-The files are not code-signed, so SmartScreen warns the first time: choose
-**More info → Run anyway**. On first start, Windows Firewall may ask about
-network access: allow it (needed only for LAN sharing).
-
-### macOS
-
-Open the `.dmg` and drag **GPT Bridge** to Applications. The app is not signed.
-The first time, right-click the app → **Open** → **Open**, or run:
-
-```bash
-xattr -cr "/Applications/GPT Bridge.app"
-```
-
-### Linux
-
-```bash
-chmod +x GPT-Bridge-*.AppImage && ./GPT-Bridge-*.AppImage
-# or on Debian/Ubuntu:
-sudo apt install ./GPT-Bridge-*.deb
-```
-
-If the AppImage does not start, install FUSE (`sudo apt install libfuse2`).
-
-## Build from source
-
-You need [Node.js](https://nodejs.org) 22 or newer and Git.
-
-```bash
-git clone https://github.com/m-maleki/GPT-Bridge.git
-cd GPT-Bridge
-npm install
-```
-
-**Run it without packaging (any OS):**
-
-```bash
-npm run dev
-```
-
-**Build the installable files** into `release/`. Each OS can only build its own
-format, so run the command on that OS:
-
-| System | Command | Output |
-| --- | --- | --- |
-| Windows | `npm run dist:win` | installer and portable `.exe` |
-| macOS | `npm run dist:mac` | `.dmg` and `.zip` |
-| Linux | `npm run dist:linux` | `.AppImage` and `.deb` |
-
-Pushing a tag such as `v0.1.0` makes GitHub Actions build all three and attach
-the files to a release.
+- **Windows:** SmartScreen warns the first time. Choose **More info → Run anyway**.
+- **macOS:** right-click the app → **Open** → **Open**, or run `xattr -cr "/Applications/GPT Bridge.app"`.
+- **Linux:** `chmod +x GPT-Bridge-*.AppImage` (needs `libfuse2`), or `sudo apt install ./GPT-Bridge-*.deb`.
 
 ## Use it
 
 1. Click **Sign in with ChatGPT** and finish in the browser. Port `1455` must be free during sign-in.
 2. Click **Start**.
-3. In your tool set Base URL and API key to the values shown in the app:
+3. In your tool, set the Base URL and API key to the values shown in the app
+   (default `http://127.0.0.1:8317/v1`).
 
 ```bash
 curl http://127.0.0.1:8317/v1/chat/completions \
@@ -104,103 +48,106 @@ curl http://127.0.0.1:8317/v1/chat/completions \
   -d '{"model":"gpt-6-luna","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-### Cursor / SDKs
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:8317/v1", api_key="<your key>")
+```
 
-- **OpenAI SDK (Python):** `OpenAI(base_url="http://127.0.0.1:8317/v1", api_key="<your key>")`
-- **OpenAI SDK (JS):** `new OpenAI({ baseURL: "http://127.0.0.1:8317/v1", apiKey: "<your key>" })`
-- **Cursor / other apps:** set the OpenAI base URL override and the API key to the same values.
+In Cursor and similar apps, set the OpenAI base URL override and API key to the same values.
+
+### Models
+
+`GET /v1/models` lists the models your account offers. A request for any other
+model is refused with `404` and `"code": "model_not_found"`. The bridge never
+swaps in another model. If you leave out `model`, it uses the first one in the list.
+
+### Images
+
+```python
+img = client.images.generate(model="gpt-6-luna", prompt="A red apple on a wooden table")
+open("apple.png", "wb").write(base64.b64decode(img.data[0].b64_json))
+
+edit = client.images.edit(image=open("apple.png", "rb"), prompt="Make it green")
+```
+
+- `model` is the chat model that reads your prompt and writes the instructions
+  for the picture. OpenAI's image model draws it, and that model is the same
+  for every chat model. Image model names such as `dall-e-3` are refused.
+- Supported: `size`, `quality`, `background`, `output_format`,
+  `output_compression`, `moderation`, `n` (1–10) and
+  `"response_format": "url"` (returns a `data:` URL). The backend may still
+  return a different size or quality than you asked for.
+- The response includes `usage` (image tokens) and `model_usage` (chat model tokens).
+- Edits take one or more images and an optional `mask`, as a multipart form or
+  as JSON with `images: [{ "image_url": "data:..." }]`.
+- `"stream": true` sends `image_generation.partial_image` and `.completed`
+  events. Set `partial_images` (1–3) for previews.
+- One image takes 20 seconds to a minute. Set the client timeout to at least two minutes.
+
+**In chat:** with **Images in chat** on (the default), `/v1/chat/completions`
+can return an image when the user asks for one. It comes as Markdown in
+`content` (`![image](data:...)`) and in `message.images` (`delta.images` when
+streaming). Older images in the history are replaced with `[image]`; only the
+last reply's images go back to the model, so "now make it blue" works. The image
+tool is offered only when `tool_choice` is unset or `"auto"` and no JSON
+response format is set. Send `"tool_choice": "none"` or turn the switch off to
+never get images.
+
+Images count against your ChatGPT plan's image limits. They are not saved in
+your ChatGPT history (the bridge sends `store: false`).
 
 ### Share on your network
 
-Turn on **Share on local network** (off by default). The app then lists your
-network address, for example `http://192.168.1.20:8317/v1`. Friends use that
-address with the same API key. Only enable it on networks you trust.
+Turn on **Share on local network** (off by default). The app shows your network
+address, for example `http://192.168.1.20:8317/v1`; others use it with the same
+API key. Enable it only on networks you trust, ideally together with HTTPS.
 
 ### HTTPS
 
-Turn on **Use HTTPS** to serve the API over TLS. The Base URL and network
-addresses then start with `https://`. Use it with **Share on local network**,
-so other devices on the network cannot read your requests.
+Turn on **Use HTTPS** to serve the API over TLS. The app makes a self-signed
+certificate for `localhost`, this computer's name and its network addresses
+(valid 397 days, key encrypted with the OS keystore). You can also choose
+**Use my own certificate…** (PEM certificate and unencrypted key, for example
+from [mkcert](https://github.com/FiloSottile/mkcert)).
 
-HTTPS encrypts the connection between your apps and the bridge. The computer
-that runs the bridge still sees every request in the clear.
+Clients must trust the certificate. Press **Export certificate…**, then:
 
-The app makes a **self-signed certificate** for `localhost`, `127.0.0.1`, this
-computer's name and its current network addresses, valid for 397 days. Its key
-is encrypted with the OS keystore, like the sign-in tokens. Clients have to
-trust the certificate once: press **Export certificate…** and then either:
+- **Windows:** `Import-Certificate -FilePath gpt-bridge.crt -CertStoreLocation Cert:\CurrentUser\Root`,
+  or double-click the file → **Install Certificate** → **Current User** →
+  **Trusted Root Certification Authorities** (not *Automatically select*).
+- **macOS:** open it in Keychain Access and set **Always Trust**.
+- **Linux:** copy it to `/usr/local/share/ca-certificates/` and run `sudo update-ca-certificates`.
+- **Node, Python and most SDKs** ignore the system store: use
+  `NODE_EXTRA_CA_CERTS=gpt-bridge.crt`, `SSL_CERT_FILE=gpt-bridge.crt`, or
+  `curl --cacert gpt-bridge.crt`.
 
-- **Trust it on the client computer:**
-  - **Windows:** double-click the `.crt` file and choose **Install Certificate** →
-    **Current User** → **Place all certificates in the following store** →
-    **Browse…** → **Trusted Root Certification Authorities**. Do not leave
-    *Automatically select the certificate store* on: Windows then puts a
-    self-signed certificate in *Intermediate Certification Authorities*, where it
-    is not trusted. Or in PowerShell:
-    `Import-Certificate -FilePath gpt-bridge.crt -CertStoreLocation Cert:\CurrentUser\Root`.
-    Restart the browser afterwards.
-  - **macOS:** open it in Keychain Access and set it to **Always Trust**.
-  - **Linux:** copy it to `/usr/local/share/ca-certificates/` and run
-    `sudo update-ca-certificates`.
-- **Pass it to one tool only:**
-  - **Python:** `SSL_CERT_FILE=gpt-bridge.crt`, or
-    `OpenAI(..., http_client=httpx.Client(verify="gpt-bridge.crt"))`.
-  - **Node:** `NODE_EXTRA_CA_CERTS=gpt-bridge.crt`.
-  - **curl:** `curl --cacert gpt-bridge.crt ...`.
+If an address is not covered (a name error such as
+`ERR_CERT_COMMON_NAME_INVALID`), the app lists it. Press **Renew certificate**
+and install the new file. Compare the SHA-256 fingerprint in the app with the
+one your client shows. HTTPS protects the connection only; the computer running
+the bridge still sees every request.
 
-Which clients use which trust store matters: browsers, .NET and `curl` on Windows
-use the Windows store, but Node.js, Python and most SDKs ship their own list, so
-installing the certificate in Windows is not enough for them. Pass the file to
-them with the variables above.
+### Settings, tray and autostart
 
-If a client still refuses the connection:
+- Change the port (1024–65535) and press **Apply**. **Generate new API key** replaces the key.
+- Closing the window keeps the app in the tray. Use **Quit** in the tray menu to stop it.
+- **Start with system** starts the app hidden with the server running (built app
+  only, not `npm run dev`). On GNOME the tray needs the AppIndicator extension.
 
-- `SEC_E_UNTRUSTED_ROOT`, `self-signed certificate` or *Not secure* in the
-  browser: the certificate is not in a trusted store for that client (see above).
-- A name error such as `ERR_CERT_COMMON_NAME_INVALID`: the address you use is not
-  in the certificate. The app lists the addresses it does not cover; press
-  **Renew certificate**, export it again and install the new file.
-- It worked and then stopped: the certificate was renewed (or the app was
-  started from another copy with its own settings), so the installed file is an
-  old one. Compare the SHA-256 fingerprint in the app with the one in the
-  certificate details.
+## Build from source
 
-The certificate is not a CA, so if its key leaks it can only impersonate the
-bridge, not other sites. Compare the SHA-256 fingerprint shown in the app with
-the one your client shows.
+Requires Node.js 22+.
 
-The app does not change the certificate on its own when this computer gets a
-new address (VPNs and virtual adapters change address often), because every
-client would have to trust the new one again. Instead it lists the addresses
-the certificate does not cover. Press **Renew certificate** to include them.
+```bash
+git clone https://github.com/m-maleki/GPT-Bridge.git
+cd GPT-Bridge
+npm install
+npm run dev            # run without packaging
+npm run dist:win       # or dist:mac / dist:linux, on that OS; output in release/
+```
 
-You can use your own certificate instead, for example from
-[mkcert](https://github.com/FiloSottile/mkcert) or Let's Encrypt for a domain:
-**Use my own certificate…** asks for the certificate (PEM, a full chain is
-fine) and its unencrypted private key.
-
-### Settings
-
-Change the port in the app (1024–65535) and press **Apply**. **Generate new API key** replaces the API key.
-
-### Tray and start with system
-
-GPT Bridge keeps running in the tray (the menu bar on macOS). Closing the
-window hides it. Click the tray icon to open the window again, and use **Quit**
-in the tray menu to stop the app. The tray menu can also start and stop the
-server.
-
-Turn on **Start with system** to start GPT Bridge when you sign in to your
-computer. It starts hidden in the tray and starts the server with your saved
-settings. Opening the app yourself shows the window. This switch works only in
-the built app (installer or portable), not with `npm run dev`.
-
-- **Windows:** adds an entry under Startup apps.
-- **macOS:** adds a launch agent in `~/Library/LaunchAgents`.
-- **Linux:** adds `gpt-bridge.desktop` to `~/.config/autostart`. On GNOME, the
-  tray icon needs the AppIndicator extension.
-
-If you move the app file, turn the switch off and on again.
+Pushing a tag such as `v0.3.0` makes GitHub Actions build all three systems and
+publish a release.
 
 ## License
 

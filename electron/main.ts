@@ -112,6 +112,7 @@ async function startServer() {
         saveTokens(t)
       },
       getKey: () => settings.apiKey,
+      imagesInChat: () => settings.imagesInChat,
       log,
     },
     material,
@@ -254,6 +255,7 @@ if (!app.requestSingleInstanceLock()) {
         port: Number(s.port) || settings.port,
         lan: s.lan === undefined ? settings.lan : !!s.lan,
         https: s.https === undefined ? settings.https : !!s.https,
+        imagesInChat: s.imagesInChat === undefined ? settings.imagesInChat : !!s.imagesInChat,
       }
       if (next.https && !settings.https) {
         // Make the certificate now, so it can be exported before the server starts; refuse if it cannot be loaded.
@@ -266,9 +268,11 @@ if (!app.requestSingleInstanceLock()) {
           throw e
         }
       }
+      // The image switch is read on every request, so only a change to how the server listens needs a restart.
+      const relisten = next.port !== settings.port || next.lan !== settings.lan || next.https !== settings.https
       settings = next
       saveSettings(settings)
-      if (wasRunning) await startServer()
+      if (wasRunning && relisten) await startServer()
       return state()
     })
     ipcMain.handle('choose-cert', async () => {

@@ -6,6 +6,7 @@ import { type Tokens, isExpiring, refresh } from './auth'
 const BASE = 'https://chatgpt.com/backend-api/codex'
 // Known ChatGPT/Codex model ids (from ChatMock's registry). Which of them actually work depends on the account's plan.
 const KNOWN_MODELS = [
+  'gpt-6.1-terra', 'gpt-6.1-sol',
   'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna',
   'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna',
   'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.2', 'gpt-5.1', 'gpt-5',
@@ -44,6 +45,8 @@ export interface ProxyDeps {
   getTokens: () => Tokens | null
   setTokens: (t: Tokens) => void
   getKey: () => string
+  /** Offer the image tool to the model on every chat request, so users can simply ask for a picture. */
+  imagesInChat: () => boolean
   log: (line: string) => void
 }
 
@@ -59,7 +62,8 @@ async function freshTokens(d: ProxyDeps, force = false): Promise<Tokens> {
   return t
 }
 
-const httpError = (status: number, message: string) => Object.assign(new Error(message), { status })
+const httpError = (status: number, message: string, type = 'invalid_request_error', code?: string) =>
+  Object.assign(new Error(message), { status, type, code })
 
 function upstreamHeaders(t: Tokens, accept: string) {
   return {
@@ -87,6 +91,342 @@ async function callUpstream(d: ProxyDeps, body: Json, signal: AbortSignal) {
   return res
 }
 
+/** The upstream error text, shortened, with the message pulled out of a JSON body when there is one. */
+function upstreamMessage(text: string): string {
+  try {
+    const j = JSON.parse(text)
+    return String(j.error?.message ?? j.detail ?? text).slice(0, 2000)
+  } catch {
+    return text.slice(0, 2000)
+  }
+}
+
+// ---- Models -------------------------------------------------------------------------------------
+
+let catalog: { account: string; at: number; slugs: Promise<string[]> } | null = null
+
+async function fetchCatalog(d: ProxyDeps): Promise<string[]> {
+  const t = await freshTokens(d)
+  const r = await fetch(`${BASE}/models?client_version=${await resolveClientVersion()}`, {
+    headers: { ...upstreamHeaders(t, 'application/json') },
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!r.ok) throw new Error(`HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`)
+  const j = (await r.json()) as Json
+  const all = ((j.models ?? []) as Json[]).filter((m) => m.slug)
+  const rank = (m: Json) => (m.visibility === 'list' ? 0 : 1e9) + (m.priority ?? 1e6)
+  d.log(`account catalog: ${all.map((m) => `${m.slug} [${m.visibility ?? '?'}${m.display_name ? ', ' + m.display_name : ''}]`).join('; ') || '(empty)'}`)
+  return all.sort((a, b) => rank(a) - rank(b)).map((m) => m.slug as string)
+}
+
+/** The models this account may use, best first. Cached for ten minutes; empty when the list cannot be loaded. */
+function accountModels(d: ProxyDeps): Promise<string[]> {
+  const account = d.getTokens()?.accountId ?? ''
+  if (catalog && catalog.account === account && Date.now() - catalog.at < 10 * 60_000) return catalog.slugs
+  const entry = { account, at: Date.now(), slugs: Promise.resolve<string[]>([]) }
+  entry.slugs = fetchCatalog(d).catch((e) => {
+    d.log(`models: could not load your account's list (${(e as Error).message})`)
+    if (catalog === entry) catalog = null // try again on the next request
+    return []
+  })
+  catalog = entry
+  return entry.slugs
+}
+
+/** The models clients may use: the account's own list, or the built-in list when it cannot be loaded. */
+async function listModels(d: ProxyDeps): Promise<string[]> {
+  const account = await accountModels(d)
+  return account.length ? account : KNOWN_MODELS
+}
+
+/**
+ * The model a request runs on. A request without a model gets the account's first model. A model the account does
+ * not offer is refused, never swapped for another one. When the account's list cannot be loaded, the name is passed
+ * on and the backend decides.
+ */
+async function resolveModel(d: ProxyDeps, requested: unknown): Promise<string> {
+  const account = await accountModels(d)
+  if (requested == null || requested === '') return account[0] ?? KNOWN_MODELS[0]
+  const name = String(requested)
+  if (!account.length || account.includes(name)) return name
+  throw httpError(
+    404,
+    `The model '${name}' is not available. Use one of: ${account.join(', ')}.`,
+    'invalid_request_error',
+    'model_not_found',
+  )
+}
+
+// ---- Images -------------------------------------------------------------------------------------
+
+const IMAGE_SIZES = ['auto', '1024x1024', '1536x1024', '1024x1536']
+const IMAGE_FORMATS = ['png', 'jpeg', 'webp']
+/** Models answered with an error when they were given the image tool; chat on them goes on without it. */
+const noImageModels = new Set<string>()
+/** Whether the backend accepts forcing the image tool; if it refuses once, the model is only asked to use it. */
+let canForceImageTool = true
+
+/** Any requested size becomes the nearest one the image tool supports, so DALL·E sizes keep working. */
+function imageSize(size: unknown): string | undefined {
+  if (typeof size !== 'string' || !size) return undefined
+  if (IMAGE_SIZES.includes(size)) return size
+  const m = /^(\d+)x(\d+)$/.exec(size)
+  if (!m) return 'auto'
+  const [w, h] = [Number(m[1]), Number(m[2])]
+  return w > h ? '1536x1024' : w < h ? '1024x1536' : '1024x1024'
+}
+
+/** OpenAI Images API options -> an image_generation tool, mapping the DALL·E values to their nearest equivalent. */
+function imageTool(o: Json): Json {
+  const tool: Json = { type: 'image_generation' }
+  const size = imageSize(o.size)
+  if (size) tool.size = size
+  const quality = ({ standard: 'medium', hd: 'high' } as Json)[o.quality] ?? o.quality
+  if (['auto', 'low', 'medium', 'high'].includes(quality)) tool.quality = quality
+  if (['auto', 'transparent', 'opaque'].includes(o.background)) tool.background = o.background
+  if (IMAGE_FORMATS.includes(o.output_format)) tool.output_format = o.output_format
+  const compression = Number(o.output_compression)
+  if (o.output_compression != null && compression >= 0 && compression <= 100) tool.output_compression = compression
+  if (['auto', 'low'].includes(o.moderation)) tool.moderation = o.moderation
+  const partials = Number(o.partial_images)
+  if (partials >= 1 && partials <= 3) tool.partial_images = partials
+  return tool
+}
+
+const imageMime = (format?: string) => `image/${IMAGE_FORMATS.includes(format ?? '') ? format : 'png'}`
+
+/** The MIME type of an uploaded image, from its first bytes when the client did not say. */
+function sniffMime(buf: Buffer, declared: string): string {
+  if (declared.startsWith('image/')) return declared
+  if (buf[0] === 0x89 && buf[1] === 0x50) return 'image/png'
+  if (buf[0] === 0xff && buf[1] === 0xd8) return 'image/jpeg'
+  if (buf.subarray(0, 4).toString() === 'RIFF' && buf.subarray(8, 12).toString() === 'WEBP') return 'image/webp'
+  if (buf.subarray(0, 3).toString() === 'GIF') return 'image/gif'
+  return 'image/png'
+}
+
+interface ImageJob {
+  model: string
+  prompt: string
+  /** Images to edit or take as reference, as URLs or data URLs. */
+  images: string[]
+  mask?: string
+  tool: Json
+}
+
+interface ImageResult {
+  b64: string
+  revisedPrompt?: string
+  format: string
+  size?: string
+  quality?: string
+  background?: string
+  /** Tokens of the image tool, the figure the OpenAI Images API reports. */
+  usage?: Json
+  /** Tokens of the chat model that read the prompt and called the tool. */
+  modelUsage?: Json
+}
+
+/** Adds up usage objects field by field, nested details included. */
+function sumUsage(list: (Json | undefined)[]): Json | undefined {
+  const add = (a: Json, b: Json): Json => {
+    for (const [k, v] of Object.entries(b)) {
+      if (typeof v === 'number') a[k] = (a[k] ?? 0) + v
+      else if (v && typeof v === 'object') a[k] = add(a[k] ?? {}, v)
+    }
+    return a
+  }
+  const present = list.filter((u): u is Json => !!u)
+  return present.length ? present.reduce((a, u) => add(a, u), {}) : undefined
+}
+
+/** One upstream request that makes one image. onPartial gets the in-progress previews when the tool asks for them. */
+async function generateImage(
+  d: ProxyDeps,
+  job: ImageJob,
+  signal: AbortSignal,
+  onPartial?: (b64: string, index: number) => void,
+): Promise<ImageResult> {
+  const tool: Json = { ...job.tool, ...(job.mask && { input_image_mask: { image_url: job.mask } }) }
+  const body = (force: boolean): Json => ({
+    model: job.model,
+    instructions: job.images.length
+      ? 'Edit the image(s) the user gives you as they describe, by calling the image_generation tool once. Do not ask questions.'
+      : 'Create the image the user describes by calling the image_generation tool once. Do not ask questions.',
+    input: [
+      {
+        type: 'message',
+        role: 'user',
+        content: [
+          ...job.images.map((url) => ({ type: 'input_image', image_url: url })),
+          { type: 'input_text', text: job.prompt },
+        ],
+      },
+    ],
+    tools: [tool],
+    tool_choice: force ? { type: 'image_generation' } : 'auto',
+    parallel_tool_calls: false,
+    store: false,
+    stream: true,
+  })
+
+  let up = await callUpstream(d, body(canForceImageTool), signal)
+  if (!up.ok && up.status === 400 && canForceImageTool) {
+    const text = await up.text()
+    if (/tool_choice/i.test(text)) {
+      canForceImageTool = false
+      d.log('images: the backend does not accept a forced image tool; asking the model to use it instead')
+      up = await callUpstream(d, body(false), signal)
+    } else {
+      throw httpError(400, upstreamMessage(text), 'upstream_error')
+    }
+  }
+  if (!up.ok) {
+    const text = await up.text()
+    d.log(`upstream ${up.status}: ${text.slice(0, 300)}`)
+    throw httpError(up.status, upstreamMessage(text), 'upstream_error')
+  }
+
+  let result: ImageResult | undefined
+  let said = ''
+  for await (const { event, data } of sse(up)) {
+    if (event === 'response.image_generation_call.partial_image' && data.partial_image_b64) {
+      onPartial?.(data.partial_image_b64, data.partial_image_index ?? 0)
+    } else if (event === 'response.output_item.done' && data.item?.type === 'image_generation_call' && data.item.result) {
+      const it = data.item
+      result = {
+        b64: it.result,
+        revisedPrompt: it.revised_prompt,
+        format: it.output_format ?? tool.output_format ?? 'png',
+        size: it.size ?? tool.size,
+        quality: it.quality ?? tool.quality,
+        background: it.background ?? tool.background,
+      }
+    } else if (event === 'response.output_text.delta') {
+      said += data.delta
+    } else if (event === 'response.completed') {
+      const image = data.response?.tool_usage?.image_gen
+      if (result) {
+        result.usage = image ?? data.response?.usage
+        if (image && data.response?.usage) result.modelUsage = data.response.usage
+      }
+    } else if (event === 'response.failed' || event === 'error') {
+      throw httpError(502, data.response?.error?.message ?? data.message ?? 'upstream error', 'upstream_error')
+    }
+  }
+  if (!result) {
+    // Usually a refusal: the model answered in words instead of drawing.
+    throw httpError(400, said.trim() ? `No image was made. The model said: ${said.trim().slice(0, 1000)}` : 'No image was made.', 'image_generation_failed')
+  }
+  return result
+}
+
+/** Runs the jobs at most `limit` at a time, keeping their order. */
+async function pooled<T>(count: number, limit: number, fn: (i: number) => Promise<T>): Promise<T[]> {
+  const out = new Array<T>(count)
+  let next = 0
+  const worker = async () => {
+    while (next < count) {
+      const i = next++
+      out[i] = await fn(i)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, count) }, worker))
+  return out
+}
+
+/** POST /images/generations and /images/edits, answered in the OpenAI Images API format. */
+async function images(d: ProxyDeps, o: Json, edit: boolean, res: http.ServerResponse, signal: AbortSignal) {
+  const prompt = typeof o.prompt === 'string' ? o.prompt.trim() : ''
+  if (!prompt) throw httpError(400, "'prompt' is required.")
+  if (edit && !o.images?.length) throw httpError(400, "'image' is required.")
+  const n = o.n == null ? 1 : Number(o.n)
+  if (!Number.isInteger(n) || n < 1 || n > 10) throw httpError(400, "'n' must be a whole number from 1 to 10.")
+
+  // The image is made by a chat model that holds the image tool, so `model` names one of the account's chat models.
+  const model = await resolveModel(d, o.model)
+  const tool = imageTool(o)
+  const job: ImageJob = { model, prompt, images: o.images ?? [], mask: o.mask, tool }
+  const created = Math.floor(Date.now() / 1000)
+  const asUrl = o.response_format === 'url'
+  const kind = edit ? 'image_edit' : 'image_generation'
+  d.log(`${edit ? 'image edit' : 'image'} via ${model} n=${n}${tool.size ? ' size=' + tool.size : ''}${tool.quality ? ' quality=' + tool.quality : ''}`)
+
+  const meta = (r: ImageResult) => ({
+    ...(r.size && { size: r.size }),
+    ...(r.quality && { quality: r.quality }),
+    ...(r.background && { background: r.background }),
+    output_format: r.format,
+  })
+
+  if (o.stream) {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
+    // A failed image ends the stream while the others may still be running; they must not write after that.
+    const send = (type: string, payload: Json) =>
+      !res.writableEnded && res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`)
+    const keepAlive = setInterval(() => !res.writableEnded && res.write(': keep-alive\n\n'), 15_000)
+    try {
+      await pooled(n, 4, async () => {
+        const r = await generateImage(d, job, signal, (b64, index) =>
+          send(`${kind}.partial_image`, { b64_json: b64, partial_image_index: index, created_at: created, ...meta({ b64, format: tool.output_format ?? 'png', size: tool.size, quality: tool.quality, background: tool.background }) }),
+        )
+        send(`${kind}.completed`, { b64_json: r.b64, created_at: created, ...meta(r), ...(r.usage && { usage: r.usage }) })
+      })
+    } catch (e) {
+      if (!signal.aborted) send('error', { error: { message: (e as Error).message, type: (e as { type?: string }).type ?? 'upstream_error' } })
+    } finally {
+      clearInterval(keepAlive)
+      res.end()
+    }
+    return
+  }
+
+  const results = await pooled(n, 4, () => generateImage(d, job, signal))
+  d.log(`${n === 1 ? 'image' : n + ' images'} done`)
+  res.writeHead(200, { 'content-type': 'application/json' })
+  res.end(
+    JSON.stringify({
+      created,
+      data: results.map((r) => ({
+        ...(asUrl ? { url: `data:${imageMime(r.format)};base64,${r.b64}` } : { b64_json: r.b64 }),
+        ...(r.revisedPrompt && { revised_prompt: r.revisedPrompt }),
+      })),
+      ...meta(results[0]),
+      model,
+      ...(sumUsage(results.map((r) => r.usage)) && { usage: sumUsage(results.map((r) => r.usage)) }),
+      ...(sumUsage(results.map((r) => r.modelUsage)) && { model_usage: sumUsage(results.map((r) => r.modelUsage)) }),
+    }),
+  )
+}
+
+/** The edit request as JSON (images: [{image_url}]) or as the multipart form the OpenAI SDKs send. */
+async function editRequest(raw: Buffer, contentType: string): Promise<Json> {
+  if (!/^multipart\/form-data/i.test(contentType)) {
+    const o = JSON.parse(raw.toString('utf8') || '{}')
+    const url = (x: any) => (typeof x === 'string' ? x : x?.image_url)
+    if (o.images?.some((x: any) => !url(x))) throw httpError(400, 'Images must be given as image_url (a URL or a data URL); file ids are not supported.')
+    return { ...o, images: (o.images ?? (o.image ? [o.image] : [])).map(url), mask: url(o.mask) }
+  }
+  const form = await new Response(new Uint8Array(raw), { headers: { 'content-type': contentType } }).formData()
+  const o: Json = {}
+  const toUrl = async (f: Blob) => {
+    const buf = Buffer.from(await f.arrayBuffer())
+    return `data:${sniffMime(buf, f.type)};base64,${buf.toString('base64')}`
+  }
+  o.images = []
+  for (const [key, value] of form.entries()) {
+    if (typeof value === 'string') {
+      if (key !== 'image' && key !== 'image[]' && key !== 'mask') o[key] = value
+    } else if (key === 'image' || key === 'image[]') {
+      o.images.push(await toUrl(value))
+    } else if (key === 'mask') {
+      o.mask = await toUrl(value)
+    }
+  }
+  if (o.stream !== undefined) o.stream = o.stream === 'true'
+  return o
+}
+
 // ---- OpenAI chat.completions -> ChatGPT Responses -------------------------------------------
 
 function textOf(c: any): string {
@@ -95,10 +435,37 @@ function textOf(c: any): string {
   return ''
 }
 
-function toResponsesBody(req: Json): Json {
+const DATA_IMAGE_MD = /!\[[^\]]*\]\((data:image\/[^)\s]+)\)/g
+
+/**
+ * Images the bridge put in an earlier reply come back in the history as megabytes of base64. Take them out of the
+ * text and return them separately, so they are not sent as text.
+ */
+function splitImages(m: Json): { text: string; urls: string[] } {
+  const urls: string[] = []
+  const text = textOf(m.content)
+    .replace(DATA_IMAGE_MD, (_, url: string) => {
+      urls.push(url)
+      return '[image]'
+    })
+    .trim()
+  for (const img of m.images ?? []) {
+    const url = typeof img?.image_url === 'string' ? img.image_url : img?.image_url?.url
+    if (url && !urls.includes(url)) urls.push(url)
+  }
+  return { text, urls }
+}
+
+function toResponsesBody(req: Json, model: string, withImageTool: boolean): Json {
   const instructions: string[] = []
   const input: Json[] = []
-  for (const m of req.messages ?? []) {
+  const messages: Json[] = req.messages ?? []
+  // Only the newest reply's pictures are shown to the model again, so "make it blue" works without resending them all.
+  let lastImages = -1
+  messages.forEach((m, i) => {
+    if (m.role === 'assistant' && !m.tool_calls?.length && splitImages(m).urls.length) lastImages = i
+  })
+  messages.forEach((m, i) => {
     if (m.role === 'system' || m.role === 'developer') {
       instructions.push(textOf(m.content))
     } else if (m.role === 'user') {
@@ -113,8 +480,17 @@ function toResponsesBody(req: Json): Json {
         ),
       })
     } else if (m.role === 'assistant') {
-      const text = textOf(m.content)
+      const { text, urls } = splitImages(m)
       if (text) input.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] })
+      if (i === lastImages)
+        input.push({
+          type: 'message',
+          role: 'user',
+          content: [
+            { type: 'input_text', text: '(For reference: the image(s) you made in your previous reply.)' },
+            ...urls.map((url) => ({ type: 'input_image', image_url: url })),
+          ],
+        })
       for (const tc of m.tool_calls ?? [])
         input.push({
           type: 'function_call',
@@ -125,19 +501,26 @@ function toResponsesBody(req: Json): Json {
     } else if (m.role === 'tool') {
       input.push({ type: 'function_call_output', call_id: m.tool_call_id, output: textOf(m.content) })
     }
-  }
-  const body: Json = {
-    model: req.model || 'gpt-5',
-    instructions: instructions.join('\n\n') || 'You are a helpful assistant.',
-    input,
-    tools: (req.tools ?? [])
-      .filter((t: Json) => t.type === 'function')
-      .map((t: Json) => ({
+  })
+
+  const tools: Json[] = []
+  for (const t of req.tools ?? []) {
+    if (t.type === 'function')
+      tools.push({
         type: 'function',
         name: t.function.name,
         description: t.function.description,
         parameters: t.function.parameters ?? { type: 'object', properties: {} },
-      })),
+      })
+    else if (t.type === 'image_generation') tools.push(imageTool({ ...t, ...t.image_generation }))
+  }
+  if (withImageTool && !tools.some((t) => t.type === 'image_generation')) tools.push({ type: 'image_generation' })
+
+  const body: Json = {
+    model,
+    instructions: instructions.join('\n\n') || 'You are a helpful assistant.',
+    input,
+    tools,
     tool_choice:
       typeof req.tool_choice === 'object' && req.tool_choice?.function
         ? { type: 'function', name: req.tool_choice.function.name }
@@ -184,13 +567,31 @@ async function* sse(res: Response): AsyncGenerator<{ event: string; data: Json }
 
 async function chatCompletions(d: ProxyDeps, req: Json, res: http.ServerResponse, signal: AbortSignal) {
   const wantStream = !!req.stream
-  const model = req.model || 'gpt-5'
-  const up = await callUpstream(d, toResponsesBody(req), signal)
+  const model = await resolveModel(d, req.model)
+  // Only when the model is free to choose: with 'required' or a forced tool it could answer with a picture
+  // instead of the call the client needs, and a picture would break a JSON-only reply.
+  const offerImages =
+    d.imagesInChat() &&
+    (req.tool_choice == null || req.tool_choice === 'auto') &&
+    !['json_object', 'json_schema'].includes(req.response_format?.type) &&
+    !noImageModels.has(model)
+  let up = await callUpstream(d, toResponsesBody(req, model, offerImages), signal)
+  if (!up.ok && up.status === 400 && offerImages) {
+    // Not every model takes the image tool; answer without it rather than failing the chat.
+    const text = await up.text()
+    if (/image_generation|image generation/i.test(text)) {
+      noImageModels.add(model)
+      d.log(`${model} does not accept the image tool; chatting without it`)
+      up = await callUpstream(d, toResponsesBody(req, model, false), signal)
+    } else {
+      up = new Response(text, { status: up.status })
+    }
+  }
   if (!up.ok) {
     const text = await up.text()
     d.log(`upstream ${up.status}: ${text.slice(0, 300)}`)
     res.writeHead(up.status, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ error: { message: text.slice(0, 2000), type: 'upstream_error' } }))
+    res.end(JSON.stringify({ error: { message: upstreamMessage(text), type: 'upstream_error' } }))
     return
   }
 
@@ -205,8 +606,11 @@ async function chatCompletions(d: ProxyDeps, req: Json, res: http.ServerResponse
     ...extra,
   })
 
+  let keepAlive: NodeJS.Timeout | undefined
   if (wantStream) {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
+    // An image takes a while and sends nothing meanwhile; SSE comments keep clients with idle timeouts connected.
+    keepAlive = setInterval(() => res.write(': keep-alive\n\n'), 15_000)
   }
   const write = (o: Json) => res.write(`data: ${JSON.stringify(o)}\n\n`)
 
@@ -214,52 +618,68 @@ async function chatCompletions(d: ProxyDeps, req: Json, res: http.ServerResponse
   let usage: Json | undefined
   let sawTool = false
   const calls: { id: string; name: string; args: string }[] = []
+  const images: Json[] = []
   const toolIndex = new Map<string, number>()
   if (wantStream) write(chunk({ role: 'assistant', content: '' }))
 
-  for await (const { event, data } of sse(up)) {
-    if (event === 'response.output_text.delta') {
-      text += data.delta
-      if (wantStream) write(chunk({ content: data.delta }))
-    } else if (event === 'response.output_item.added' && data.item?.type === 'function_call') {
-      sawTool = true
-      const idx = calls.length
-      toolIndex.set(data.item.id, idx)
-      calls.push({ id: data.item.call_id, name: data.item.name, args: '' })
-      if (wantStream)
-        write(
-          chunk({
-            tool_calls: [
-              { index: idx, id: data.item.call_id, type: 'function', function: { name: data.item.name, arguments: '' } },
-            ],
-          }),
-        )
-    } else if (event === 'response.function_call_arguments.delta') {
-      const idx = toolIndex.get(data.item_id)
-      if (idx !== undefined) {
-        calls[idx].args += data.delta
-        if (wantStream) write(chunk({ tool_calls: [{ index: idx, function: { arguments: data.delta } }] }))
-      }
-    } else if (event === 'response.completed') {
-      const u = data.response?.usage
-      if (u)
-        usage = {
-          prompt_tokens: u.input_tokens ?? 0,
-          completion_tokens: u.output_tokens ?? 0,
-          total_tokens: u.total_tokens ?? 0,
+  try {
+    for await (const { event, data } of sse(up)) {
+      if (event === 'response.output_text.delta') {
+        text += data.delta
+        if (wantStream) write(chunk({ content: data.delta }))
+      } else if (event === 'response.output_item.added' && data.item?.type === 'image_generation_call') {
+        d.log('generating an image…')
+      } else if (event === 'response.output_item.done' && data.item?.type === 'image_generation_call' && data.item.result) {
+        // The picture goes in the text as Markdown, which most chat apps show, and in `images` (the OpenRouter format).
+        const url = `data:${imageMime(data.item.output_format)};base64,${data.item.result}`
+        const image = { type: 'image_url', image_url: { url } }
+        const md = `${text && !text.endsWith('\n') ? '\n\n' : ''}![image](${url})\n\n`
+        images.push(image)
+        text += md
+        d.log(`image made (${Math.round((data.item.result.length * 3) / 4 / 1024)} KB)`)
+        if (wantStream) write(chunk({ content: md, images: [image] }))
+      } else if (event === 'response.output_item.added' && data.item?.type === 'function_call') {
+        sawTool = true
+        const idx = calls.length
+        toolIndex.set(data.item.id, idx)
+        calls.push({ id: data.item.call_id, name: data.item.name, args: '' })
+        if (wantStream)
+          write(
+            chunk({
+              tool_calls: [
+                { index: idx, id: data.item.call_id, type: 'function', function: { name: data.item.name, arguments: '' } },
+              ],
+            }),
+          )
+      } else if (event === 'response.function_call_arguments.delta') {
+        const idx = toolIndex.get(data.item_id)
+        if (idx !== undefined) {
+          calls[idx].args += data.delta
+          if (wantStream) write(chunk({ tool_calls: [{ index: idx, function: { arguments: data.delta } }] }))
         }
-    } else if (event === 'response.failed' || event === 'error') {
-      const msg = data.response?.error?.message ?? data.message ?? 'upstream error'
-      if (wantStream) {
-        write({ error: { message: msg } })
-        res.write('data: [DONE]\n\n')
-        res.end()
-      } else {
-        res.writeHead(502, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ error: { message: msg } }))
+      } else if (event === 'response.completed') {
+        const u = data.response?.usage
+        if (u)
+          usage = {
+            prompt_tokens: u.input_tokens ?? 0,
+            completion_tokens: u.output_tokens ?? 0,
+            total_tokens: u.total_tokens ?? 0,
+          }
+      } else if (event === 'response.failed' || event === 'error') {
+        const msg = data.response?.error?.message ?? data.message ?? 'upstream error'
+        if (wantStream) {
+          write({ error: { message: msg } })
+          res.write('data: [DONE]\n\n')
+          res.end()
+        } else {
+          res.writeHead(502, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: msg } }))
+        }
+        return
       }
-      return
     }
+  } finally {
+    clearInterval(keepAlive)
   }
 
   const finish = sawTool ? 'tool_calls' : 'stop'
@@ -282,6 +702,7 @@ async function chatCompletions(d: ProxyDeps, req: Json, res: http.ServerResponse
             message: {
               role: 'assistant',
               content: text || null,
+              ...(images.length && { images }),
               ...(calls.length && {
                 tool_calls: calls.map((c) => ({
                   id: c.id,
@@ -298,26 +719,28 @@ async function chatCompletions(d: ProxyDeps, req: Json, res: http.ServerResponse
   }
 }
 
-async function listModels(d: ProxyDeps): Promise<string[]> {
-  let account: string[] = []
-  try {
-    const t = await freshTokens(d)
-    const r = await fetch(`${BASE}/models?client_version=${await resolveClientVersion()}`, {
-      headers: { ...upstreamHeaders(t, 'application/json') },
-    })
-    if (!r.ok) throw new Error(`HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`)
-    const j = (await r.json()) as Json
-    const all = ((j.models ?? []) as Json[]).filter((m) => m.slug)
-    const rank = (m: Json) => (m.visibility === 'list' ? 0 : 1e9) + (m.priority ?? 1e6)
-    account = all.sort((a, b) => rank(a) - rank(b)).map((m) => m.slug as string)
-    d.log(`account catalog: ${all.map((m) => `${m.slug} [${m.visibility ?? '?'}${m.display_name ? ', ' + m.display_name : ''}]`).join('; ') || '(empty)'}`)
-  } catch (e) {
-    d.log(`models: could not load your account's list (${(e as Error).message})`)
+// ---- HTTP server ------------------------------------------------------------------------------
+
+const MAX_BODY = 64 * 1024 * 1024
+
+async function readBody(req: http.IncomingMessage): Promise<Buffer> {
+  const parts: Buffer[] = []
+  let size = 0
+  for await (const c of req) {
+    size += (c as Buffer).length
+    if (size > MAX_BODY) throw httpError(413, 'The request is larger than 64 MB.')
+    parts.push(c as Buffer)
   }
-  return [...account, ...KNOWN_MODELS.filter((m) => !account.includes(m))]
+  return Buffer.concat(parts)
 }
 
-// ---- HTTP server ------------------------------------------------------------------------------
+const parseJson = (raw: Buffer): Json => {
+  try {
+    return JSON.parse(raw.toString('utf8') || '{}')
+  } catch {
+    throw httpError(400, 'The request body is not valid JSON.')
+  }
+}
 
 /** Plain HTTP, or HTTPS when a certificate and key are given. */
 export function createProxy(d: ProxyDeps, tls?: { cert: string; key: string }): http.Server | https.Server {
@@ -351,18 +774,25 @@ export function createProxy(d: ProxyDeps, tls?: { cert: string; key: string }): 
         })
       }
       if (req.method === 'POST' && path === '/chat/completions') {
-        let raw = ''
-        for await (const c of req) raw += c
-        const body = JSON.parse(raw || '{}')
-        d.log(`chat ${body.model ?? ''} stream=${!!body.stream}`)
+        const body = parseJson(await readBody(req))
+        d.log(`chat ${body.model ?? '(default model)'} stream=${!!body.stream}`)
         return await chatCompletions(d, body, res, ac.signal)
+      }
+      if (req.method === 'POST' && path === '/images/generations') {
+        return await images(d, parseJson(await readBody(req)), false, res, ac.signal)
+      }
+      if (req.method === 'POST' && path === '/images/edits') {
+        const body = await editRequest(await readBody(req), req.headers['content-type'] ?? '')
+        return await images(d, body, true, res, ac.signal)
       }
       json(404, { error: { message: `Unknown route ${req.method} ${path}` } })
     } catch (e) {
-      const err = e as Error & { status?: number }
+      const err = e as Error & { status?: number; type?: string; code?: string }
       if (ac.signal.aborted) return
-      d.log(`error: ${err.message}`)
-      if (!res.headersSent) json(err.status ?? 500, { error: { message: err.message } })
+      d.log(`error: ${err.message.slice(0, 300)}`)
+      if (!res.headersSent) json(err.status ?? 500, {
+          error: { message: err.message, type: err.type ?? 'server_error', ...(err.code && { code: err.code }) },
+        })
       else res.end()
     }
   }

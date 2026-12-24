@@ -1,5 +1,5 @@
 export interface BridgeState {
-  settings: { port: number; apiKey: string; lan: boolean; autoStart: boolean; https: boolean; certFile: string; keyFile: string }
+  settings: { port: number; apiKey: string; lan: boolean; autoStart: boolean; https: boolean; certFile: string; keyFile: string; imagesInChat: boolean }
   running: boolean
   serverError: string
   autoStartSupported: boolean
@@ -18,7 +18,7 @@ declare global {
       logout(): Promise<BridgeState>
       start(): Promise<BridgeState>
       stop(): Promise<BridgeState>
-      setSettings(s: { port?: number; lan?: boolean; https?: boolean }): Promise<BridgeState>
+      setSettings(s: { port?: number; lan?: boolean; https?: boolean; imagesInChat?: boolean }): Promise<BridgeState>
       setAutoStart(enabled: boolean): Promise<BridgeState>
       regenKey(): Promise<BridgeState>
       chooseCert(): Promise<BridgeState>
