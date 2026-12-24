@@ -25,8 +25,8 @@ Get the file for your system from the
 | System | File |
 | --- | --- |
 | Windows | `GPT-Bridge-Setup-<version>.exe` (installer, no admin needed) or `GPT-Bridge-Portable-<version>.exe` (single file) |
-| macOS | `GPT Bridge-<version>.dmg` or `.zip` |
-| Linux | `GPT-Bridge-<version>.AppImage` or `.deb` |
+| macOS | `GPT-Bridge-<version>-mac-arm64.dmg` or `.zip` |
+| Linux | `GPT-Bridge-<version>-x86_64.AppImage` or `GPT-Bridge-<version>-amd64.deb` |
 
 The files are not code-signed:
 
@@ -134,6 +134,20 @@ the bridge still sees every request.
 - **Start with system** starts the app hidden with the server running (built app
   only, not `npm run dev`). On GNOME the tray needs the AppIndicator extension.
 
+### Updates
+
+The app checks GitHub for a new release shortly after it starts and every six hours; **Check for updates**
+(in Settings and the tray menu) checks now. When there is one, a bar shows the new version and its notes.
+One click on **Update** downloads it (with progress), installs it and starts the new version:
+
+- **Windows installer and AppImage:** through the standard Electron updater, silently.
+- **Windows portable:** the new exe replaces the old one once the app has quit.
+- **macOS:** the new app replaces the old one once the app has quit (the folder must be writable, as
+  `/Applications` is for an admin account).
+- **.deb:** the system asks for your password, then installs the package with `apt`.
+
+A copy run with `npm run dev` cannot update itself; use `git pull`.
+
 ## Build from source
 
 Requires Node.js 22+.
@@ -147,7 +161,8 @@ npm run dist:win       # or dist:mac / dist:linux, on that OS; output in release
 ```
 
 Pushing a tag such as `v0.3.0` makes GitHub Actions build all three systems and
-publish a release.
+publish a release. The release must include the `latest*.yml` and `.blockmap` files, which the
+updater reads. Raise `version` in `package.json` to match the tag, or the update is not seen as new.
 
 ## License
 

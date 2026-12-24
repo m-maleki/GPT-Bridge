@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld('bridge', {
   renewCert: () => ipcRenderer.invoke('renew-cert'),
   exportCert: () => ipcRenderer.invoke('export-cert'),
   copy: (t: string) => ipcRenderer.invoke('copy', t),
+  checkUpdate: () => ipcRenderer.invoke('check-update'),
+  update: () => ipcRenderer.invoke('update'),
   onLog: (cb: (line: string) => void) => {
     const h = (_: unknown, l: string) => cb(l)
     ipcRenderer.on('log', h)
