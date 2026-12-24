@@ -72,11 +72,17 @@ edit = client.images.edit(image=open("apple.png", "rb"), prompt="Make it green")
 
 - `model` is the chat model that reads your prompt and writes the instructions
   for the picture. OpenAI's image model draws it, and that model is the same
-  for every chat model. Image model names such as `dall-e-3` are refused.
+  for every chat model. Image model names such as `gpt-image-1` or `dall-e-3`
+  are refused with `model_not_found` and a message that lists the chat models.
 - Supported: `size`, `quality`, `background`, `output_format`,
   `output_compression`, `moderation`, `n` (1–10) and
-  `"response_format": "url"` (returns a `data:` URL). The backend may still
-  return a different size or quality than you asked for.
+  `"response_format": "url"` (returns a `data:` URL). An unknown `quality` or a
+  `size` that is not `WxH` is refused with `400`. Other `WxH` sizes are mapped to
+  the nearest of `1024x1024`, `1536x1024` and `1024x1536`.
+- The backend may still make a different size or quality than you asked for.
+  The response reports what was made: `size` is read from the image itself, and
+  `quality` is the backend's value. When either differs from the request, the
+  response has a `warnings` array (not part of the OpenAI format).
 - The response includes `usage` (image tokens) and `model_usage` (chat model tokens).
 - Edits take one or more images and an optional `mask`, as a multipart form or
   as JSON with `images: [{ "image_url": "data:..." }]`.

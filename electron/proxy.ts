@@ -166,23 +166,33 @@ const noImageModels = new Set<string>()
 /** Whether the backend accepts forcing the image tool; if it refuses once, the model is only asked to use it. */
 let canForceImageTool = true
 
-/** Any requested size becomes the nearest one the image tool supports, so DALL·E sizes keep working. */
-function imageSize(size: unknown): string | undefined {
-  if (typeof size !== 'string' || !size) return undefined
-  if (IMAGE_SIZES.includes(size)) return size
-  const m = /^(\d+)x(\d+)$/.exec(size)
-  if (!m) return 'auto'
+const IMAGE_QUALITIES = ['auto', 'low', 'medium', 'high']
+
+/**
+ * Any requested WxH size becomes the nearest one the image tool supports, so DALL·E sizes keep working. Anything
+ * else is refused when `strict` (the Images API), and left to the tool's default otherwise (a chat tool definition).
+ */
+function imageSize(size: unknown, strict: boolean): string | undefined {
+  if (size == null || size === '') return undefined
+  if (typeof size === 'string' && IMAGE_SIZES.includes(size)) return size
+  const m = typeof size === 'string' ? /^(\d+)x(\d+)$/.exec(size) : null
+  if (!m) {
+    if (strict) throw httpError(400, `'size' must be one of ${IMAGE_SIZES.join(', ')} (or another WxH size, which is mapped to the nearest).`, 'invalid_request_error', 'invalid_size')
+    return undefined
+  }
   const [w, h] = [Number(m[1]), Number(m[2])]
   return w > h ? '1536x1024' : w < h ? '1024x1536' : '1024x1024'
 }
 
 /** OpenAI Images API options -> an image_generation tool, mapping the DALL·E values to their nearest equivalent. */
-function imageTool(o: Json): Json {
+function imageTool(o: Json, strict = false): Json {
   const tool: Json = { type: 'image_generation' }
-  const size = imageSize(o.size)
+  const size = imageSize(o.size, strict)
   if (size) tool.size = size
   const quality = ({ standard: 'medium', hd: 'high' } as Json)[o.quality] ?? o.quality
-  if (['auto', 'low', 'medium', 'high'].includes(quality)) tool.quality = quality
+  if (IMAGE_QUALITIES.includes(quality)) tool.quality = quality
+  else if (strict && quality != null && quality !== '')
+    throw httpError(400, `'quality' must be one of ${IMAGE_QUALITIES.join(', ')} (or standard, hd).`, 'invalid_request_error', 'invalid_quality')
   if (['auto', 'transparent', 'opaque'].includes(o.background)) tool.background = o.background
   if (IMAGE_FORMATS.includes(o.output_format)) tool.output_format = o.output_format
   const compression = Number(o.output_compression)
@@ -203,6 +213,44 @@ function sniffMime(buf: Buffer, declared: string): string {
   if (buf.subarray(0, 4).toString() === 'RIFF' && buf.subarray(8, 12).toString() === 'WEBP') return 'image/webp'
   if (buf.subarray(0, 3).toString() === 'GIF') return 'image/gif'
   return 'image/png'
+}
+
+/** Width x height read from a PNG, JPEG or WebP file's header, or undefined when it cannot be read. */
+function imageDims(b64: string): string | undefined {
+  // Headers are near the start (a JPEG's SOF usually within the first few KB); decode only a prefix.
+  const buf = Buffer.from(b64.slice(0, 256 * 1024 - ((256 * 1024) % 4)), 'base64')
+  const fmt = (w: number, h: number) => (w > 0 && h > 0 ? `${w}x${h}` : undefined)
+  try {
+    if (buf[0] === 0x89 && buf.subarray(12, 16).toString() === 'IHDR') return fmt(buf.readUInt32BE(16), buf.readUInt32BE(20))
+    if (buf.subarray(0, 4).toString() === 'RIFF' && buf.subarray(8, 12).toString() === 'WEBP') {
+      const chunk = buf.subarray(12, 16).toString()
+      if (chunk === 'VP8 ') return fmt(buf.readUInt16LE(26) & 0x3fff, buf.readUInt16LE(28) & 0x3fff)
+      if (chunk === 'VP8L') {
+        const bits = buf.readUInt32LE(21)
+        return fmt((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
+      }
+      if (chunk === 'VP8X') return fmt(buf.readUIntLE(24, 3) + 1, buf.readUIntLE(27, 3) + 1)
+      return undefined
+    }
+    if (buf[0] === 0xff && buf[1] === 0xd8) {
+      let i = 2
+      while (i + 9 < buf.length) {
+        if (buf[i] !== 0xff) return undefined
+        const marker = buf[i + 1]
+        if (marker === 0xff) {
+          i++ // fill byte
+          continue
+        }
+        // SOF0-SOF15, except DHT (C4), JPG (C8) and DAC (CC), carry the frame size.
+        if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker))
+          return fmt(buf.readUInt16BE(i + 7), buf.readUInt16BE(i + 5))
+        i += 2 + buf.readUInt16BE(i + 2)
+      }
+    }
+  } catch {
+    /* truncated or unusual header */
+  }
+  return undefined
 }
 
 interface ImageJob {
@@ -227,6 +275,15 @@ interface ImageResult {
   modelUsage?: Json
 }
 
+/** How the image differs from an explicit (not auto) size or quality request, as readable phrases. */
+function mismatches(tool: Json, r: ImageResult): string[] {
+  const off: string[] = []
+  if (tool.size && tool.size !== 'auto' && r.size && r.size !== tool.size) off.push(`size ${tool.size} was requested, ${r.size} was made`)
+  if (tool.quality && tool.quality !== 'auto' && r.quality && r.quality !== tool.quality)
+    off.push(`quality ${tool.quality} was requested, ${r.quality} was made`)
+  return off
+}
+
 /** Adds up usage objects field by field, nested details included. */
 function sumUsage(list: (Json | undefined)[]): Json | undefined {
   const add = (a: Json, b: Json): Json => {
@@ -248,11 +305,18 @@ async function generateImage(
   onPartial?: (b64: string, index: number) => void,
 ): Promise<ImageResult> {
   const tool: Json = { ...job.tool, ...(job.mask && { input_image_mask: { image_url: job.mask } }) }
+  // The tool settings alone have been seen to be overridden; also state them to the model that makes the call.
+  const target = [
+    tool.size && tool.size !== 'auto' && `size ${tool.size}`,
+    tool.quality && tool.quality !== 'auto' && `quality ${tool.quality}`,
+  ].filter(Boolean)
   const body = (force: boolean): Json => ({
     model: job.model,
-    instructions: job.images.length
-      ? 'Edit the image(s) the user gives you as they describe, by calling the image_generation tool once. Do not ask questions.'
-      : 'Create the image the user describes by calling the image_generation tool once. Do not ask questions.',
+    instructions:
+      (job.images.length
+        ? 'Edit the image(s) the user gives you as they describe, by calling the image_generation tool once. Do not ask questions.'
+        : 'Create the image the user describes by calling the image_generation tool once. Do not ask questions.') +
+      (target.length ? ` Call the tool with exactly ${target.join(' and ')}.` : ''),
     input: [
       {
         type: 'message',
@@ -294,14 +358,17 @@ async function generateImage(
       onPartial?.(data.partial_image_b64, data.partial_image_index ?? 0)
     } else if (event === 'response.output_item.done' && data.item?.type === 'image_generation_call' && data.item.result) {
       const it = data.item
+      // Report what was made, never what was asked for: the size is read from the image itself.
       result = {
         b64: it.result,
         revisedPrompt: it.revised_prompt,
         format: it.output_format ?? tool.output_format ?? 'png',
-        size: it.size ?? tool.size,
-        quality: it.quality ?? tool.quality,
-        background: it.background ?? tool.background,
+        size: imageDims(it.result) ?? it.size,
+        quality: it.quality,
+        background: it.background,
       }
+      const off = mismatches(tool, result)
+      if (off.length) d.log(`images: the backend did not follow the request (${off.join('; ')})`)
     } else if (event === 'response.output_text.delta') {
       said += data.delta
     } else if (event === 'response.completed') {
@@ -344,8 +411,18 @@ async function images(d: ProxyDeps, o: Json, edit: boolean, res: http.ServerResp
   if (!Number.isInteger(n) || n < 1 || n > 10) throw httpError(400, "'n' must be a whole number from 1 to 10.")
 
   // The image is made by a chat model that holds the image tool, so `model` names one of the account's chat models.
+  const chat = typeof o.model === 'string' && /^(gpt-image|dall-e|chatgpt-image)/i.test(o.model) ? await listModels(d) : []
+  if (chat.length && !chat.includes(o.model)) {
+    throw httpError(
+      404,
+      `The model '${o.model}' is not available. This API has no separate image models: set 'model' to a chat model ` +
+        `(${chat.join(', ')}); it hands the prompt to OpenAI's image tool, which is the same for every chat model.`,
+      'invalid_request_error',
+      'model_not_found',
+    )
+  }
   const model = await resolveModel(d, o.model)
-  const tool = imageTool(o)
+  const tool = imageTool(o, true)
   const job: ImageJob = { model, prompt, images: o.images ?? [], mask: o.mask, tool }
   const created = Math.floor(Date.now() / 1000)
   const asUrl = o.response_format === 'url'
@@ -358,6 +435,11 @@ async function images(d: ProxyDeps, o: Json, edit: boolean, res: http.ServerResp
     ...(r.background && { background: r.background }),
     output_format: r.format,
   })
+  // Not part of the OpenAI format: says when the backend did not follow the requested size or quality.
+  const warnings = (rs: ImageResult[]) => {
+    const all = [...new Set(rs.flatMap((r) => mismatches(tool, r)))]
+    return all.length ? { warnings: all.map((w) => `The backend did not follow the request: ${w}.`) } : {}
+  }
 
   if (o.stream) {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
@@ -368,9 +450,9 @@ async function images(d: ProxyDeps, o: Json, edit: boolean, res: http.ServerResp
     try {
       await pooled(n, 4, async () => {
         const r = await generateImage(d, job, signal, (b64, index) =>
-          send(`${kind}.partial_image`, { b64_json: b64, partial_image_index: index, created_at: created, ...meta({ b64, format: tool.output_format ?? 'png', size: tool.size, quality: tool.quality, background: tool.background }) }),
+          send(`${kind}.partial_image`, { b64_json: b64, partial_image_index: index, created_at: created, ...meta({ b64, format: tool.output_format ?? 'png', size: imageDims(b64) }) }),
         )
-        send(`${kind}.completed`, { b64_json: r.b64, created_at: created, ...meta(r), ...(r.usage && { usage: r.usage }) })
+        send(`${kind}.completed`, { b64_json: r.b64, created_at: created, ...meta(r), ...(r.usage && { usage: r.usage }), ...warnings([r]) })
       })
     } catch (e) {
       if (!signal.aborted) send('error', { error: { message: (e as Error).message, type: (e as { type?: string }).type ?? 'upstream_error' } })
@@ -392,6 +474,7 @@ async function images(d: ProxyDeps, o: Json, edit: boolean, res: http.ServerResp
         ...(r.revisedPrompt && { revised_prompt: r.revisedPrompt }),
       })),
       ...meta(results[0]),
+      ...warnings(results),
       model,
       ...(sumUsage(results.map((r) => r.usage)) && { usage: sumUsage(results.map((r) => r.usage)) }),
       ...(sumUsage(results.map((r) => r.modelUsage)) && { model_usage: sumUsage(results.map((r) => r.modelUsage)) }),
