@@ -47,7 +47,7 @@ export interface ProxyDeps {
   getKey: () => string
   /** Offer the image tool to the model on every chat request, so users can simply ask for a picture. */
   imagesInChat: () => boolean
-  log: (line: string) => void
+  log: (line: string, details?: Record<string, string | number | boolean | null>) => void
 }
 
 type Json = Record<string, any>
@@ -565,7 +565,13 @@ async function* sse(res: Response): AsyncGenerator<{ event: string; data: Json }
   }
 }
 
-async function chatCompletions(d: ProxyDeps, req: Json, res: http.ServerResponse, signal: AbortSignal) {
+async function chatCompletions(
+  d: ProxyDeps,
+  req: Json,
+  res: http.ServerResponse,
+  signal: AbortSignal,
+  onResult: (details: Record<string, string | number | boolean | null>) => void,
+) {
   const wantStream = !!req.stream
   const model = await resolveModel(d, req.model)
   // Only when the model is free to choose: with 'required' or a forced tool it could answer with a picture
@@ -590,6 +596,7 @@ async function chatCompletions(d: ProxyDeps, req: Json, res: http.ServerResponse
   if (!up.ok) {
     const text = await up.text()
     d.log(`upstream ${up.status}: ${text.slice(0, 300)}`)
+    onResult({ 'model error': upstreamMessage(text), 'upstream status': up.status })
     res.writeHead(up.status, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ error: { message: upstreamMessage(text), type: 'upstream_error' } }))
     return
@@ -667,6 +674,7 @@ async function chatCompletions(d: ProxyDeps, req: Json, res: http.ServerResponse
           }
       } else if (event === 'response.failed' || event === 'error') {
         const msg = data.response?.error?.message ?? data.message ?? 'upstream error'
+        onResult({ 'model error': String(msg).slice(0, 500), 'upstream status': 502 })
         if (wantStream) {
           write({ error: { message: msg } })
           res.write('data: [DONE]\n\n')
@@ -683,6 +691,14 @@ async function chatCompletions(d: ProxyDeps, req: Json, res: http.ServerResponse
   }
 
   const finish = sawTool ? 'tool_calls' : 'stop'
+  const safeReply = text.replace(/!\[[^\]]*\]\(data:image\/[^)\s]+\)/g, '[generated image]')
+  const replyLog = safeReply.length > 20000 ? `${safeReply.slice(0, 20000)}\n[truncated in activity log]` : safeReply
+  onResult({
+    'model reply': replyLog || (calls.length ? `[tool calls: ${calls.map((call) => call.name).join(', ')}]` : '(empty reply)'),
+    'tool calls': calls.map((call) => call.name).join(', '),
+    'generated images': images.length,
+    'upstream status': 200,
+  })
   if (wantStream) {
     write(chunk({}, finish, usage ? { usage } : {}))
     res.write('data: [DONE]\n\n')
@@ -775,8 +791,48 @@ export function createProxy(d: ProxyDeps, tls?: { cert: string; key: string }): 
       }
       if (req.method === 'POST' && path === '/chat/completions') {
         const body = parseJson(await readBody(req))
-        d.log(`chat ${body.model ?? '(default model)'} stream=${!!body.stream}`)
-        return await chatCompletions(d, body, res, ac.signal)
+        const messages = Array.isArray(body.messages) ? body.messages : []
+        const contentLength = messages.reduce((total: number, message: Json) => {
+          const value = typeof message.content === 'string' ? message.content : JSON.stringify(message.content ?? '')
+          return total + value.length
+        }, 0)
+        const startedAt = Date.now()
+        let completionDetails: Record<string, string | number | boolean | null> = {}
+        const contentForLog = (value: unknown): string => {
+          if (typeof value === 'string') return value
+          if (!Array.isArray(value)) return ''
+          return value.map((part: Json) => {
+            if (typeof part === 'string') return part
+            if (typeof part?.text === 'string') return part.text
+            const type = String(part?.type ?? 'content')
+            return type.includes('image') ? '[image attachment]' : `[${type}]`
+          }).join('\n')
+        }
+        const lastUser = [...messages].reverse().find((message: Json) => message.role === 'user')
+        const rawUserMessage = lastUser ? contentForLog(lastUser.content) : ''
+        const userMessage = rawUserMessage.length > 20000 ? `${rawUserMessage.slice(0, 20000)}\n[truncated in activity log]` : rawUserMessage
+        const requestDetails = {
+          method: req.method,
+          endpoint: req.url ?? path,
+          model: body.model ?? '(default model)',
+          streaming: !!body.stream,
+          messages: messages.length,
+          roles: [...new Set(messages.map((message: Json) => String(message.role ?? 'unknown')))].join(', ') || 'none',
+          'user message': userMessage || '(no text message)',
+          'input characters': contentLength,
+          tools: Array.isArray(body.tools) ? body.tools.length : 0,
+          'response format': body.response_format?.type ?? 'default',
+        }
+        res.once('finish', () => d.log(`chat ${body.model ?? '(default model)'} stream=${!!body.stream} status=${res.statusCode}`, {
+          ...requestDetails,
+          status: res.statusCode,
+          'duration ms': Date.now() - startedAt,
+          streaming: !!body.stream,
+          'content type': String(res.getHeader('content-type') ?? 'unknown'),
+          'upstream status': res.statusCode,
+          ...completionDetails,
+        }))
+        return await chatCompletions(d, body, res, ac.signal, (details) => { completionDetails = details })
       }
       if (req.method === 'POST' && path === '/images/generations') {
         return await images(d, parseJson(await readBody(req)), false, res, ac.signal)
@@ -789,7 +845,12 @@ export function createProxy(d: ProxyDeps, tls?: { cert: string; key: string }): 
     } catch (e) {
       const err = e as Error & { status?: number; type?: string; code?: string }
       if (ac.signal.aborted) return
-      d.log(`error: ${err.message.slice(0, 300)}`)
+      d.log(`error: ${err.message.slice(0, 300)}`, {
+        method: req.method ?? 'unknown',
+        endpoint: req.url ?? 'unknown',
+        status: err.status ?? 500,
+        type: err.type ?? 'server_error',
+      })
       if (!res.headersSent) json(err.status ?? 500, {
           error: { message: err.message, type: err.type ?? 'server_error', ...(err.code && { code: err.code }) },
         })

@@ -9,6 +9,7 @@ export interface BridgeState {
   /** The HTTPS certificate in use; null when HTTPS is off. */
   tls: { mode: 'self-signed' | 'custom'; fingerprint: string; names: string[]; validTo: string; missing: string[] } | null
 }
+export interface LogEntry { id: number; line: string; details?: Record<string, string | number | boolean | null> }
 declare global {
   interface Window {
     bridge: {
@@ -26,7 +27,9 @@ declare global {
       renewCert(): Promise<BridgeState>
       exportCert(): Promise<BridgeState>
       copy(t: string): Promise<void>
-      onLog(cb: (line: string) => void): () => void
+      getLogs(): Promise<LogEntry[]>
+      exportLogs(): Promise<boolean>
+      onLog(cb: (entry: LogEntry) => void): () => void
       onState(cb: (state: BridgeState) => void): () => void
     }
   }

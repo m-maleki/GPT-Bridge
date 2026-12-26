@@ -3,7 +3,7 @@ import type http from 'node:http'
 import type https from 'node:https'
 import path from 'node:path'
 import os from 'node:os'
-import { BrowserWindow, Menu, Tray, app, clipboard, dialog, ipcMain } from 'electron'
+import { BrowserWindow, Menu, Tray, app, clipboard, dialog, ipcMain, screen } from 'electron'
 import { cancelLogin, login } from './auth'
 import { HIDDEN_ARG, autoStartSupported, setAutoStart } from './autostart'
 import { createProxy } from './proxy'
@@ -29,8 +29,16 @@ let serverError = ''
 let quitting = false
 /** The certificate the HTTPS server uses, so the built-in test panel can trust it and the user can export it. */
 let tlsMaterial: TlsMaterial | null = null
+type LogEntry = { id: number; line: string; details?: Record<string, string | number | boolean | null> }
+const logHistory: LogEntry[] = []
+let nextLogId = 1
 
-const log = (line: string) => win?.webContents.send('log', `${new Date().toLocaleTimeString('en-GB')}  ${line}`)
+const log = (line: string, details?: Record<string, string | number | boolean | null>) => {
+  const entry = { id: nextLogId++, line: `${new Date().toLocaleTimeString('en-GB')}  ${line}`, ...(details && { details }) }
+  logHistory.push(entry)
+  if (logHistory.length > 5000) logHistory.splice(0, logHistory.length - 5000)
+  win?.webContents.send('log', entry)
+}
 
 const customCert = () => !!(settings.certFile && settings.keyFile)
 
@@ -132,11 +140,12 @@ async function startServer() {
 }
 
 function createWindow() {
+  const { width: workWidth, height: workHeight } = screen.getPrimaryDisplay().workAreaSize
   win = new BrowserWindow({
-    width: 1180,
-    height: 860,
-    minWidth: 640,
-    minHeight: 600,
+    width: Math.max(640, Math.min(1060, Math.round(workWidth * 0.82))),
+    height: Math.max(580, Math.min(760, Math.round(workHeight * 0.82))),
+    minWidth: 620,
+    minHeight: 560,
     show: false,
     backgroundColor: '#0a0a14',
     autoHideMenuBar: true,
@@ -145,6 +154,7 @@ function createWindow() {
       : { titleBarStyle: 'hidden' as const, titleBarOverlay: { color: '#0a0a14', symbolColor: '#e8e9f3', height: 48 } }),
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true },
   })
+  win.webContents.setZoomFactor(0.92)
   win.once('ready-to-show', () => win?.show())
   // Closing the window keeps the app and its server running in the tray; Quit in the tray menu ends it.
   win.on('close', (e) => {
@@ -226,6 +236,20 @@ if (!app.requestSingleInstanceLock()) {
     })
 
     ipcMain.handle('state', () => state())
+    ipcMain.handle('get-logs', () => logHistory)
+    ipcMain.handle('export-logs', async () => {
+      const result = await dialog.showSaveDialog(win!, {
+        title: 'Export activity log',
+        defaultPath: `gpt-bridge-logs-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`,
+        filters: [{ name: 'Text files', extensions: ['txt'] }, { name: 'JSON files', extensions: ['json'] }],
+      })
+      if (result.canceled || !result.filePath) return false
+      const content = result.filePath.toLowerCase().endsWith('.json')
+        ? JSON.stringify(logHistory, null, 2)
+        : logHistory.map((entry) => [entry.line, ...Object.entries(entry.details ?? {}).map(([key, value]) => `${key}: ${String(value)}`)].join('\n')).join('\n\n')
+      await fs.promises.writeFile(result.filePath, content, 'utf8')
+      return true
+    })
     ipcMain.handle('login', async () => {
       tokens = await login()
       saveTokens(tokens)

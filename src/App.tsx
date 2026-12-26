@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { BridgeState } from './bridge.d'
+import type { BridgeState, LogEntry } from './bridge.d'
 
 const isMac = /Mac/i.test(navigator.userAgent)
 const card = 'rounded-[20px] border border-white/10 bg-white/5 p-5 backdrop-blur'
@@ -24,6 +24,8 @@ function CopyBtn({ value }: { value: string }) {
     </button>
   )
 }
+
+const formatLogEntry = (entry: LogEntry) => [entry.line, ...Object.entries(entry.details ?? {}).map(([key, value]) => `${key}: ${String(value)}`)].join('\n')
 
 function Row({ name, value, secret }: { name: string; value: string; secret?: boolean }) {
   const [show, setShow] = useState(!secret)
@@ -221,7 +223,10 @@ export function App() {
   const [s, setS] = useState<BridgeState | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [logs, setLogs] = useState<string[]>([])
+  const [logs, setLogs] = useState<LogEntry[]>([])
+  const [logQuery, setLogQuery] = useState('')
+  const [expandedLog, setExpandedLog] = useState<number | null>(null)
+  const [logsCopied, setLogsCopied] = useState(false)
   const [port, setPort] = useState('')
   const logRef = useRef<HTMLDivElement>(null)
 
@@ -230,7 +235,12 @@ export function App() {
       setS(st)
       setPort(String(st.settings.port))
     })
-    const offLog = window.bridge.onLog((l) => setLogs((p) => [...p.slice(-39), l]))
+    const offLog = window.bridge.onLog((entry) => setLogs((p) => p.some((item) => item.id === entry.id) ? p : [...p, entry]))
+    void window.bridge.getLogs().then((history) => setLogs((p) => {
+      const byId = new Map(history.map((entry) => [entry.id, entry]))
+      p.forEach((entry) => byId.set(entry.id, entry))
+      return [...byId.values()].sort((a, b) => a.id - b.id)
+    }))
     // The tray menu can start or stop the server while this window is open.
     const offState = window.bridge.onState(setS)
     return () => {
@@ -238,9 +248,12 @@ export function App() {
       offState()
     }
   }, [])
-  useEffect(() => {
-    logRef.current?.scrollTo(0, logRef.current.scrollHeight)
-  }, [logs])
+  const filteredLogs = logs.filter((entry) => `${entry.line} ${JSON.stringify(entry.details ?? {})}`.toLowerCase().includes(logQuery.trim().toLowerCase()))
+  const copyAllLogs = async () => {
+    await window.bridge.copy(logs.map(formatLogEntry).join('\n\n'))
+    setLogsCopied(true)
+    setTimeout(() => setLogsCopied(false), 1200)
+  }
 
   const run = async (fn: () => Promise<BridgeState | void>) => {
     setBusy(true)
@@ -458,9 +471,31 @@ export function App() {
           </section>
 
           <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[20px] border border-white/10 bg-black/35 p-5">
-            <div className={`${label} mb-2`}>Activity</div>
-            <div ref={logRef} className="flex min-h-0 flex-1 flex-col justify-end overflow-hidden font-mono text-xs leading-[1.9] text-[#9fa3c4]">
-              {logs.length ? logs.slice(-12).map((l, i) => <div key={i} className="truncate"><span className="text-cyan-400">●</span> {l}</div>) : <span>No activity yet</span>}
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className={label}>Activity <span className="ml-1 normal-case tracking-normal text-[#777b9b]">{logs.length}</span></div>
+              <div className="flex gap-2">
+                <button type="button" disabled={!logs.length} onClick={() => void copyAllLogs()} className={ghost}>{logsCopied ? 'Copied' : 'Copy all'}</button>
+                <button type="button" disabled={!logs.length} onClick={() => void window.bridge.exportLogs()} className={ghost}>Export</button>
+              </div>
+            </div>
+            <input value={logQuery} onChange={(e) => setLogQuery(e.target.value)} placeholder="Filter activity?" aria-label="Filter activity logs" className={`${inset} mb-2 shrink-0 px-3 py-2 text-xs text-[#e8e9f3] placeholder:text-[#777b9b]`} />
+            <div ref={logRef} className="log-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto pr-1 font-mono text-xs leading-relaxed text-[#9fa3c4]">
+              {filteredLogs.length ? filteredLogs.map((entry) => (
+                <div key={entry.id} className="border-b border-white/[0.07] py-1">
+                  <div className="grid min-h-9 grid-cols-[minmax(0,1fr)_auto] items-center gap-2">
+                    <button type="button" aria-expanded={expandedLog === entry.id} onClick={() => setExpandedLog(expandedLog === entry.id ? null : entry.id)} className="flex min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-left hover:bg-white/[0.04] hover:text-white">
+                      <span className="w-3 shrink-0 text-center text-cyan-400">{expandedLog === entry.id ? '?' : '+'}</span>
+                      <span className="min-w-0 flex-1 truncate">{entry.line}</span>
+                    </button>
+                    <button type="button" onClick={() => void window.bridge.copy(formatLogEntry(entry))} className="shrink-0 rounded px-2 py-1 text-[11px] text-[#a5a8c8] hover:bg-white/10 hover:text-white">Copy</button>
+                  </div>
+                  {expandedLog === entry.id && <div className="ml-5 mt-1.5 grid grid-cols-[minmax(82px,0.38fr)_minmax(0,1fr)] overflow-hidden rounded-lg border border-white/10 bg-black/25 text-[11px]">
+                    <div className="border-b border-white/[0.06] px-3 py-2 text-[#858aa9]">Event</div><div className="min-w-0 border-b border-white/[0.06] px-3 py-2 text-[#d5d7eb]">{entry.line.slice(9)}</div>
+                    <div className="border-b border-white/[0.06] px-3 py-2 text-[#858aa9]">Record</div><div className="min-w-0 border-b border-white/[0.06] px-3 py-2 text-[#d5d7eb]">#{entry.id} ? {entry.line.slice(0, 8)}</div>
+                    {Object.entries(entry.details ?? {}).length ? Object.entries(entry.details ?? {}).map(([key, value]) => <div key={key} className="contents"><div className="border-b border-white/[0.06] px-3 py-2 text-[#858aa9]">{key}</div><div className={`min-w-0 whitespace-pre-wrap break-words border-b border-white/[0.06] px-3 py-2 text-[#d5d7eb] ${key === 'user message' || key === 'model reply' ? 'log-scroll max-h-48 overflow-y-auto' : ''}`}>{String(value)}</div></div>) : <><div className="px-3 py-2 text-[#858aa9]">Details</div><div className="min-w-0 px-3 py-2 text-[#a5a8c8]">No extra metadata was recorded for this event.</div></>}
+                  </div>}
+                </div>
+              )) : <div className="py-3 text-[#777b9b]">{logs.length ? 'No matching activity' : 'No activity yet'}</div>}
             </div>
           </section>
         </div>

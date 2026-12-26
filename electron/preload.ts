@@ -15,8 +15,10 @@ contextBridge.exposeInMainWorld('bridge', {
   renewCert: () => ipcRenderer.invoke('renew-cert'),
   exportCert: () => ipcRenderer.invoke('export-cert'),
   copy: (t: string) => ipcRenderer.invoke('copy', t),
-  onLog: (cb: (line: string) => void) => {
-    const h = (_: unknown, l: string) => cb(l)
+  getLogs: () => ipcRenderer.invoke('get-logs'),
+  exportLogs: () => ipcRenderer.invoke('export-logs'),
+  onLog: (cb: (entry: { id: number; line: string; details?: Record<string, string | number | boolean | null> }) => void) => {
+    const h = (_: unknown, l: { id: number; line: string; details?: Record<string, string | number | boolean | null> }) => cb(l)
     ipcRenderer.on('log', h)
     return () => ipcRenderer.off('log', h)
   },
