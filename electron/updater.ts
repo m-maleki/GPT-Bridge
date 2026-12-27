@@ -231,15 +231,20 @@ async function installMac(file: string) {
   runAfterQuit(
     [
       'set -e',
-      `while kill -0 ${process.pid} 2>/dev/null; do sleep 0.5; done`,
+      `APP=${q(bundle)}`,
+      'STAGED="$APP.new-$$"',
+      'OLD="$APP.old-$$"',
       'TMP=$(mktemp -d)',
+      // The old app stays until the new one is in place; on any failure it is put back. Either way the app opens again.
+      `trap 'rm -rf "$STAGED" "$TMP"; [ -d "$APP" ] || mv "$OLD" "$APP"; rm -rf "$OLD"; open "$APP"' EXIT`,
+      `while kill -0 ${process.pid} 2>/dev/null; do sleep 0.5; done`,
       `ditto -x -k ${q(file)} "$TMP"`,
       'NEW=$(find "$TMP" -maxdepth 1 -name "*.app" | head -n 1)',
       '[ -n "$NEW" ]',
-      `rm -rf ${q(bundle)}`,
-      `mv "$NEW" ${q(bundle)}`,
-      `xattr -cr ${q(bundle)} || true`,
-      `open ${q(bundle)}`,
+      'ditto "$NEW" "$STAGED"',
+      'xattr -cr "$STAGED" || true',
+      'mv "$APP" "$OLD"',
+      'mv "$STAGED" "$APP"',
     ].join('\n'),
     'sh',
   )
