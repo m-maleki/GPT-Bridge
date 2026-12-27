@@ -19,6 +19,7 @@ import {
 } from './store'
 import { type TlsMaterial, describe, generateSelfSigned, isExpiring, leafPem, loadCustom } from './tls'
 import { trayIcon } from './tray-icon'
+import { checkForUpdates, startUpdater, update as runUpdate, updateState } from './updater'
 
 let win: BrowserWindow | null = null
 let tray: Tray | null = null
@@ -81,6 +82,7 @@ function state() {
       .filter((i) => i && i.family === 'IPv4' && !i.internal)
       .map((i) => `${scheme}://${i!.address}:${settings.port}/v1`),
     tls: tlsInfo(),
+    update: updateState(),
   }
 }
 
@@ -186,6 +188,15 @@ function updateTray() {
   if (!tray) return
   const running = !!server?.listening
   const status = running ? `Server running · :${settings.port}` : 'Server stopped'
+  const u = updateState()
+  const update: Electron.MenuItemConstructorOptions =
+    u.status === 'installing'
+      ? { label: 'Installing update…', enabled: false }
+      : u.status === 'available'
+        ? { label: `Update to ${u.version}`, click: () => (showWindow(), void runUpdate()) }
+        : u.status === 'downloading'
+          ? { label: `Downloading update… ${u.percent ?? 0}%`, enabled: false }
+          : { label: 'Check for updates', enabled: u.status !== 'checking', click: () => void checkForUpdates(true) }
   tray.setImage(trayIcon(running))
   tray.setToolTip(`GPT Bridge — ${status}`)
   tray.setContextMenu(
@@ -197,6 +208,7 @@ function updateTray() {
         ? { label: 'Stop server', click: () => void stopServer().then(pushState) }
         : { label: 'Start server', enabled: !!tokens, click: () => void startServer().then(pushState) },
       { type: 'separator' },
+      update,
       { label: 'Quit', click: quit },
     ]),
   )
@@ -361,6 +373,14 @@ if (!app.requestSingleInstanceLock()) {
       return state()
     })
     ipcMain.handle('copy', (_, t: string) => clipboard.writeText(String(t)))
+    ipcMain.handle('check-update', async () => {
+      await checkForUpdates(true)
+      return state()
+    })
+    ipcMain.handle('update', async () => {
+      await runUpdate()
+      return state()
+    })
 
     // Re-register on every start so the entry follows the app if it was moved.
     if (settings.autoStart) {
@@ -378,6 +398,7 @@ if (!app.requestSingleInstanceLock()) {
       createWindow()
     }
     if (tokens) void startServer()
+    startUpdater({ changed: pushState, log, beforeQuit: () => (quitting = true) })
   })
 
   // macOS: clicking the Dock icon brings the window back.

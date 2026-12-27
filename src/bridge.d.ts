@@ -8,6 +8,18 @@ export interface BridgeState {
   lanUrls: string[]
   /** The HTTPS certificate in use; null when HTTPS is off. */
   tls: { mode: 'self-signed' | 'custom'; fingerprint: string; names: string[]; validTo: string; missing: string[] } | null
+  update: UpdateState
+}
+export interface UpdateState {
+  status: 'idle' | 'checking' | 'none' | 'available' | 'downloading' | 'installing' | 'error'
+  current: string
+  version?: string
+  notes?: string
+  percent?: number
+  error?: string
+  /** False only when run from source, which cannot update itself. */
+  canInstall: boolean
+  url?: string
 }
 export interface LogEntry { id: number; line: string; details?: Record<string, string | number | boolean | null> }
 declare global {
@@ -30,6 +42,8 @@ declare global {
       getLogs(): Promise<LogEntry[]>
       exportLogs(): Promise<boolean>
       onLog(cb: (entry: LogEntry) => void): () => void
+      checkUpdate(): Promise<BridgeState>
+      update(): Promise<BridgeState>
       onState(cb: (state: BridgeState) => void): () => void
     }
   }

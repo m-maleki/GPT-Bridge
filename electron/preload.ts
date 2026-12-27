@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld('bridge', {
   renewCert: () => ipcRenderer.invoke('renew-cert'),
   exportCert: () => ipcRenderer.invoke('export-cert'),
   copy: (t: string) => ipcRenderer.invoke('copy', t),
+  checkUpdate: () => ipcRenderer.invoke('check-update'),
+  update: () => ipcRenderer.invoke('update'),
   getLogs: () => ipcRenderer.invoke('get-logs'),
   exportLogs: () => ipcRenderer.invoke('export-logs'),
   onLog: (cb: (entry: { id: number; line: string; details?: Record<string, string | number | boolean | null> }) => void) => {

@@ -219,6 +219,66 @@ function TestCard({ s }: { s: BridgeState }) {
   )
 }
 
+/** Shown under the header while a newer release is offered, downloading or installing. One click does it all. */
+function UpdateBanner({ s }: { s: BridgeState }) {
+  const u = s.update
+  const [hidden, setHidden] = useState('')
+  const [notes, setNotes] = useState(false)
+  const [starting, setStarting] = useState(false)
+  const working = starting || u.status === 'downloading' || u.status === 'installing'
+  if (!working && u.status !== 'available' && !(u.status === 'error' && u.version)) return null
+  if (u.status === 'available' && !starting && hidden === u.version) return null
+  const go = async () => {
+    setStarting(true)
+    setNotes(false)
+    try {
+      await window.bridge.update()
+    } finally {
+      setStarting(false)
+    }
+  }
+  const pct = u.status === 'installing' ? 100 : (u.percent ?? 0)
+  return (
+    <div className="shrink-0 rounded-xl border border-cyan-300/30 bg-cyan-400/10 px-4 py-3 text-sm">
+      <div className="flex items-center gap-3">
+        {working && <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-cyan-300/30 border-t-cyan-300" aria-hidden="true" />}
+        <span className="min-w-0 flex-1 truncate">
+          {u.status === 'installing'
+            ? `Installing version ${u.version}… the app restarts by itself.`
+            : u.status === 'downloading'
+              ? `Downloading version ${u.version}… ${pct}%`
+              : starting
+                ? 'Starting the update…'
+                : u.status === 'error'
+                  ? <span className="text-red-300">Update failed: {u.error}</span>
+                  : <>Version <b>{u.version}</b> is available — you have {u.current}.</>}
+        </span>
+        {!working && u.notes && (
+          <button type="button" onClick={() => setNotes(!notes)} className="shrink-0 text-xs text-[#a5a8c8] underline hover:text-white">
+            {notes ? 'Hide notes' : "What's new"}
+          </button>
+        )}
+        {!working && u.status === 'available' && (
+          <button type="button" onClick={() => setHidden(u.version ?? '')} className="shrink-0 text-xs text-[#a5a8c8] hover:text-white">
+            Later
+          </button>
+        )}
+        {!working && (
+          <button type="button" onClick={() => void go()} className={`shrink-0 ${grad}`}>
+            {u.status === 'error' ? 'Try again' : 'Update'}
+          </button>
+        )}
+      </div>
+      {working && (
+        <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-white/10">
+          <div className="h-full rounded-full bg-gradient-to-r from-[#7c5cff] to-[#22d3ee] transition-all duration-300" style={{ width: `${Math.max(pct, 3)}%` }} />
+        </div>
+      )}
+      {notes && u.notes && <div className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap text-xs leading-relaxed text-[#c9cbe3]">{u.notes}</div>}
+    </div>
+  )
+}
+
 export function App() {
   const [s, setS] = useState<BridgeState | null>(null)
   const [busy, setBusy] = useState(false)
@@ -307,6 +367,8 @@ export function App() {
           </button>
         </div>
       </header>
+
+      <UpdateBanner s={s} />
 
       {(error || s.serverError) && <div className="shrink-0 truncate rounded-xl border border-red-400/30 bg-red-500/15 px-4 py-2.5 text-sm text-red-300">{error || s.serverError}</div>}
 
@@ -465,9 +527,26 @@ export function App() {
                 <span className={`absolute top-[3px] h-[18px] w-[18px] rounded-full bg-[#e8e9f3] transition-all ${s.settings.autoStart ? 'left-[21px]' : 'left-[3px]'}`} />
               </button>
             </div>
-            <button type="button" onClick={() => run(() => window.bridge.regenKey())} className="mt-4 text-[13px] text-[#a5a8c8] underline hover:text-white">
-              Generate new API key
-            </button>
+            <div className="mt-4 flex items-center justify-between gap-4 text-[13px]">
+              <button type="button" onClick={() => run(() => window.bridge.regenKey())} className="text-[#a5a8c8] underline hover:text-white">
+                Generate new API key
+              </button>
+              <span className="flex min-w-0 items-center gap-2 text-xs text-[#a5a8c8]">
+                <span className="truncate">
+                  v{s.update.current}
+                  {s.update.status === 'none' && ' · up to date'}
+                  {s.update.status === 'error' && !s.update.version && <span className="text-red-300" title={s.update.error}> · check failed</span>}
+                </span>
+                <button
+                  type="button"
+                  disabled={s.update.status === 'checking' || s.update.status === 'downloading'}
+                  onClick={() => run(() => window.bridge.checkUpdate())}
+                  className="shrink-0 rounded-lg border border-white/20 px-2.5 py-1 text-xs text-[#e8e9f3] hover:bg-white/10 disabled:opacity-50"
+                >
+                  {s.update.status === 'checking' ? 'Checking…' : 'Check for updates'}
+                </button>
+              </span>
+            </div>
           </section>
 
           <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[20px] border border-white/10 bg-black/35 p-5">
